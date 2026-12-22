@@ -1,33 +1,49 @@
-# 在 Pascal 显卡上运行 llama.cpp
+# 在 Tesla P100 上运行 llama.cpp
 
-本版面向计算能力 **6.1** 的 NVIDIA GPU，例如 GTX 1070、1080 Ti 和 Tesla P40。
-Tesla P100 属于 6.0，无法使用这里的 SM 6.1 专用路径。可用
+`sm60` 分支面向计算能力 **6.0** 的 NVIDIA Tesla P100（GP100）。
+GTX 10 系列和 Tesla P40 请使用 [main 分支](https://github.com/jimmypury/llama.cpp-pascal-optimized/tree/main) 的 SM 6.1 版本。可用
 `nvidia-smi --query-gpu=name,compute_cap --format=csv` 查看型号和计算能力。
 
 ## 下载预编译包
 
-从 [Releases](https://github.com/jimmypury/llama.cpp-pascal-optimized/releases) 下载对应系统的压缩包和 `SHA256SUMS`。选择文件名中含有 `cu129` 的附件。
+从 [Releases](https://github.com/jimmypury/llama.cpp-pascal-optimized/releases) 下载对应系统的压缩包和 `SHA256SUMS`。选择文件名中含有 `p100-sm60-cu129` 的附件。
 Windows 使用 `windows-x64.zip`，Linux 使用 `linux-x64.tar.gz`。需要支持 AVX2 的 x86-64 CPU 及兼容 CUDA 12.9 的 NVIDIA 驱动。Linux 包基于 Ubuntu 24.04，需系统提供 OpenSSL 3 和 libgomp。Windows 需安装 Microsoft Visual C++ 2015–2022 x64 运行库。
 
 压缩包自带 CUDA Runtime 和 cuBLAS，无需安装开发工具包。解压整个目录，保留程序旁的动态库。进入解压目录后在 Linux 运行 `./llama-cli --list-devices`，在 Windows PowerShell 运行 `.\llama-cli.exe --list-devices` 检查显卡是否可见。下面示例中的 `./build-pascal/bin/` 相应换成解压目录。模型需单独下载。
 
-[Pascal CUDA 12.9 Release](https://github.com/jimmypury/llama.cpp-pascal-optimized/actions/workflows/pascal-release.yml) 在 main 更新时自动运行，纯文档改动除外。也可以选择 main 并点击 Run workflow。两端均通过编译、SM 6.1 机器码检查和帮助命令检查后，工作流会生成独立版本标签并发布两个压缩包及校验文件。托管构建机不执行 GPU 推理。
+[Pascal CUDA 12.9 Release](https://github.com/jimmypury/llama.cpp-pascal-optimized/actions/workflows/pascal-release.yml) 在 sm60 更新时自动运行，纯文档改动除外。也可以选择 sm60 并点击 Run workflow。两端均通过编译、SM 6.0 机器码检查、主机端解量化校验和帮助命令检查后，工作流会生成以 `p100-sm60-cu129-` 开头的版本标签并发布两个压缩包及校验文件。托管构建机不执行 GPU 推理。
+
+## 真机自检和性能对比
+
+解压后在 Linux 运行 `./test-p100`，在 Windows PowerShell 运行 `.\test-p100.exe`。无需模型。测试在 GPU 上执行六种权重的矩阵运算，并与 CPU 结果比对，包括有填充的输入列和跨越临时缓冲区边界的 PTQ1 矩阵。成功会打印 `P100 graph computations passed`。退出码 77 表示跳过，请检查 NVIDIA 驱动及 `CUDA_VISIBLE_DEVICES`。加 `--host` 只检查权重解码。
+
+GP100 支持双路 FP16 运算，缺少 DP4A 指令。对 Q4_0、Q8_0、Q4_K、Q5_K、Q6_K 和 PTQ1_0 的常规稠密矩阵，当输入为 1 至 4 列 FP32 时，每个 warp 计算一行，解码出的权重在列间复用，直接读取激活值并以 FP32 累加，省去激活量化和临时 Q8 缓冲区。其他布局及融合算子可能使用原有路径。
+
+在解压目录下用同一模型比较两次的 `tg128`（逐词生成）和 `pp512`（提示处理）。先确认日志显示模型已卸载到 P100。以下是 Linux 示例，Windows 可在 PowerShell 用 `$env:GGML_CUDA_P100_GEMV="off"` 关闭专用解码，删除该环境变量即可恢复。
+
+```sh
+MODEL=/path/to/model.gguf
+./llama-bench -m "$MODEL" -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -p 512 -n 128 -r 3
+GGML_CUDA_P100_GEMV=off ./llama-bench -m "$MODEL" -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -p 512 -n 128 -r 3
+```
+
+关闭后，常规 Q 系列使用原有调度，PTQ1 使用分块 cuBLAS 路径。两种路径的数值舍入可能不同。实际速度取决于具体模型、批量和显存占用，目前还没有 P100 实测数据。
 
 ## 编译
 
 建议在 Linux 上使用 CUDA Toolkit 12.9、受其支持的 GCC 和 CMake。
-CUDA 13 已移除对 SM 6.1 的离线编译支持。先用 `nvcc --version` 确认当前工具链。
+CUDA 13 已移除对 SM 6.0 的离线编译支持。先用 `nvcc --version` 确认当前工具链。
 安装多个版本时可通过 `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc` 指定编译器。
 
 ```sh
-git clone https://github.com/jimmypury/llama.cpp-pascal-optimized.git
+git clone --branch sm60 https://github.com/jimmypury/llama.cpp-pascal-optimized.git
 cd llama.cpp-pascal-optimized
 cmake -S . -B build-pascal -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DCMAKE_CUDA_ARCHITECTURES=61-real \
+    -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DCMAKE_CUDA_ARCHITECTURES=60-real \
     -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_UI=OFF
 cmake --build build-pascal --config Release -j 4 --target \
-    llama-server llama-bench llama-perplexity test-turbo3-native test-ptq1-pascal test-gdn-chunk-pascal
-ctest --test-dir build-pascal -C Release -R '^test-turbo3-cpu$' --output-on-failure
+    llama-server llama-bench llama-perplexity test-turbo3-native test-p100 test-gdn-chunk-pascal
+ctest --test-dir build-pascal -C Release -R '^(test-turbo3-cpu|test-p100-host)$' --output-on-failure
 ctest --test-dir build-pascal -C Release -L cuda --output-on-failure
 ```
 
@@ -97,8 +113,8 @@ done
 | 功能 | 适用条件和调试开关 |
 |---|---|
 | Turbo3 | CUDA 直接读取压缩块，预填充和解码共用寄存器内核。`GGML_CUDA_T3_DECODE_TILE` 支持 `auto`、`scalar`、`warp1`、`warp4`。 |
-| PTQ1 | 仅针对已有 PTQ1_0 三值权重的稠密矩阵。SM 6.1 自动选择 GEMV 或 DP4A MMQ。普通 Q4/Q8 权重不会自动转换。`GGML_CUDA_PTQ1_PASCAL_GEMV=off` 关闭该 CUDA 路径，`GGML_CUDA_PTQ1_PASCAL_MMQ=off` 仅禁用 MMQ，`GGML_CUDA_PTQ1_PASCAL_MULTI=on` 试用 2 至 4 列内核。 |
-| Gated DeltaNet | SM 6.1 的 FP32 标量门控、宽度 128、至少 64 个 token 时自动启用分段计算。`GGML_CUDA_GDN_PASCAL` 支持 `auto`、`off`、`staged`。实验性分块可设置 `GGML_CUDA_GDN_PASCAL_CHUNK=16` 或 `32`，会增加工作区用量。 |
+| PTQ1 | 仅针对已有 PTQ1_0 三值权重的稠密矩阵。超过 4 列时分块解码权重并调用 cuBLAS SGEMM，单个 FP32 权重缓冲区最多 64 MiB。普通 Q4/Q8 权重不会自动转换。`GGML_CUDA_PTQ1_PASCAL_GEMV=off` 关闭 PTQ1 CUDA 路径。 |
+| Gated DeltaNet | SM 6.0 的 FP32 标量门控、宽度 128、至少 64 个 token 时自动启用分段计算。`GGML_CUDA_GDN_PASCAL` 支持 `auto`、`off`、`staged`。实验性分块可设置 `GGML_CUDA_GDN_PASCAL_CHUNK=16` 或 `32`，会增加工作区用量。 |
 
 ## 来源及兼容性
 

@@ -148,7 +148,7 @@ int main(int argc,char ** argv) {
     CUDA_CHECK(err);
     if (!count) return 77;
     cudaDeviceProp prop;CUDA_CHECK(cudaGetDeviceProperties(&prop,0));
-    if(prop.major!=6 || prop.minor!=1) { std::puts("SKIP: requires sm_61"); return 77; }
+    if(prop.major!=6 || (prop.minor!=0 && prop.minor!=1)) { std::puts("SKIP: requires sm_60 or sm_61"); return 77; }
     const bool perf=argc>1 && std::string(argv[1])=="--perf";
     if(perf) {
         for(int t : {64,256,512,1024,2048}) check({t,48,16,1,1,1,1,true,false},true);

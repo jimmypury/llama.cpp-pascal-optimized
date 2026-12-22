@@ -3674,7 +3674,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 if (a->type == GGML_TYPE_PTQ1_0) {
                     static const char * mode = getenv("GGML_CUDA_PTQ1_PASCAL_GEMV");
-                    return cc_dev == 610 && (!mode || strcmp(mode, "off") != 0) &&
+                    const bool p100 = cc_dev == GGML_CUDA_CC_PASCAL && b->nb[0] == sizeof(float) &&
+                                      b->nb[1] % sizeof(float) == 0 && b->nb[1]/sizeof(float) <= INT_MAX &&
+                                      (b->ne[1] == 1 || b->nb[1]/sizeof(float) >= size_t(a->ne[0])) &&
+                                      a->ne[1] <= INT_MAX - 4;
+                    return (p100 || cc_dev == GGML_CUDA_CC_DP4A) && (!mode || strcmp(mode, "off") != 0) &&
                            op->op == GGML_OP_MUL_MAT && op->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
                            ggml_is_matrix(a) && ggml_is_matrix(b) && ggml_is_contiguous(a) && ggml_is_contiguous(op) &&
                            a->ne[0] % 128 == 0 && a->ne[0] <= 98304 && b->ne[1] <= 65535 &&

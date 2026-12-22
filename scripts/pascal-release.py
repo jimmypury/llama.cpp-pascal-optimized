@@ -1,4 +1,4 @@
-"""Build and package the x64 Pascal release on GitHub-hosted runners."""
+"""Build and package the x64 Tesla P100 release on GitHub-hosted runners."""
 
 import argparse
 import hashlib
@@ -14,9 +14,9 @@ import tempfile
 WINDOWS = os.name == "nt"
 PLATFORM = "windows" if WINDOWS else "linux"
 EXE = ".exe" if WINDOWS else ""
-TOOLS = ("llama-cli", "llama-server", "llama-bench", "llama-quantize", "llama-perplexity")
+TOOLS = ("llama-cli", "llama-server", "llama-bench", "llama-quantize", "llama-perplexity", "test-p100")
 CUDA = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / "pascal-cuda-12.9.1"
-BUILD = Path("build-pascal-release")
+BUILD = Path("build-p100-release")
 REDIST = "https://developer.download.nvidia.com/compute/cuda/redist/"
 MANIFEST_SHA256 = "8335301010b0023ee1ff61eb11e2600ca62002d76780de4089011ad77e0c7630"
 
@@ -64,8 +64,8 @@ def build():
         "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
         "-DGGML_NATIVE=OFF", "-DGGML_BACKEND_DL=ON",
         "-DGGML_CUDA=ON", "-DGGML_CUDA_FA=ON", "-DGGML_CUDA_NCCL=OFF",
-        "-DCMAKE_CUDA_ARCHITECTURES=61-real", f"-DCMAKE_CUDA_COMPILER={nvcc.as_posix()}",
-        f"-DCUDAToolkit_ROOT={CUDA.as_posix()}", "-DLLAMA_BUILD_TESTS=OFF",
+        "-DCMAKE_CUDA_ARCHITECTURES=60-real", f"-DCMAKE_CUDA_COMPILER={nvcc.as_posix()}",
+        f"-DCUDAToolkit_ROOT={CUDA.as_posix()}", "-DLLAMA_BUILD_TESTS=ON",
         "-DLLAMA_BUILD_EXAMPLES=OFF", "-DLLAMA_BUILD_APP=OFF",
     ]
     if WINDOWS:
@@ -80,7 +80,7 @@ def build():
 
 def package():
     binaries = BUILD / "bin"
-    name = f"llama-pascal-cu129-{PLATFORM}-x64"
+    name = f"llama-p100-sm60-cu129-{PLATFORM}-x64"
     stage = BUILD / name
     stage.mkdir()
     for tool in TOOLS:
@@ -94,9 +94,9 @@ def package():
         if backend == "cuda":
             dump = CUDA / "bin" / ("cuobjdump" + EXE)
             images = subprocess.check_output([dump, "--list-elf", plugin], text=True)
-            if "sm_61" not in images:
-                raise RuntimeError("CUDA backend is missing SM 6.1 device code")
-            print("Verified sm_61 in", plugin)
+            if "sm_60" not in images or "sm_61" in images:
+                raise RuntimeError("CUDA backend must target SM 6.0")
+            print("Verified sm_60 in", plugin)
     for lib in ("cudart", "cublas", "cublasLt"):
         runtime = CUDA / "bin" / f"{lib}64_12.dll" if WINDOWS else CUDA / "lib" / f"lib{lib}.so.12"
         shutil.copy2(runtime, stage)
@@ -108,6 +108,7 @@ def package():
         shutil.copy2(BUILD / "_deps/boringssl-src/LICENSE", stage / "LICENSE-BoringSSL")
 
     # No NVIDIA hardware is required to load the CLI with dynamically loaded backends.
+    subprocess.run([(stage / ("test-p100" + EXE)).resolve(), "--host"], cwd=stage, check=True, timeout=90)
     for tool in ("llama-server", "llama-bench"):
         help_text = subprocess.check_output([(stage / (tool + EXE)).resolve(), "--help"],
                                             cwd=stage, stderr=subprocess.STDOUT, timeout=90)

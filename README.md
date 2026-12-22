@@ -1,9 +1,9 @@
 # llama.cpp
 
-> **NVIDIA Pascal · SM 6.1 实验版**　[中文编译、运行和测试指南](docs/pascal.md)
+> **Tesla P100 · SM 6.0 · CUDA 12.9.1**　[中文编译、运行和测试指南](docs/pascal.md)
 >
-> 基于官方 `2bd161d3`，移植 Turbo3 KV 缓存、PTQ1 三值矩阵运算和 Gated DeltaNet 内核。
-> GTX 10 系列和 Tesla P40 可下载 [Windows 和 Linux 预编译包](https://github.com/jimmypury/llama.cpp-pascal-optimized/releases/latest)，或查看 [构建状态](https://github.com/jimmypury/llama.cpp-pascal-optimized/actions/workflows/pascal-release.yml)。下方的官方预编译包不含这些改动。
+> `sm60` 分支基于官方 `2bd161d3`，为 GP100 提供双路 FP16 解量化、FP32 累加、分块 PTQ1 预填充和 Gated DeltaNet 优化。
+> 在 [Releases](https://github.com/jimmypury/llama.cpp-pascal-optimized/releases) 选择名称含 `p100-sm60-cu129` 的 Windows 或 Linux 包，解压后运行 `test-p100` 自检。GTX 10 系列和 Tesla P40 请用 [main 分支](https://github.com/jimmypury/llama.cpp-pascal-optimized/tree/main) 的 SM 6.1 包。
 > Turbo3 需要显式开启，低比特缓存可能影响输出质量。
 
 

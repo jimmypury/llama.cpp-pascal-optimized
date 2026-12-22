@@ -11,6 +11,7 @@
 #include "mmvq.cuh"
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmvq-ptq1-pascal.cuh"
+#include "mm-p100.cuh"
 #endif
 #include "mm-small-k.cuh"
 
@@ -482,6 +483,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     GGML_TENSOR_BINARY_OP_LOCALS
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_PASCAL &&
+            ggml_is_quantized(src0->type) && p100_mul_mat(ctx, src0, src1, dst)) {
+        return false;
+    }
     if (src0->type == GGML_TYPE_PTQ1_0) {
         ggml_cuda_mul_mat_ptq1_pascal(ctx, dst);
         return false;

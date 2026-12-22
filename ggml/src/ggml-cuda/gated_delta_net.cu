@@ -435,7 +435,8 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static int pascal_gdn_tile(int device, int64_t width, int64_t tokens) {
-    if (ggml_cuda_info().devices[device].cc != 610 || tokens < 16) return 0;
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if ((cc != GGML_CUDA_CC_PASCAL && cc != GGML_CUDA_CC_DP4A) || tokens < 16) return 0;
     static const int stage = [] {
         const char * s = getenv("GGML_CUDA_GDN_PASCAL");
         if (!s || !strcmp(s, "auto")) return 0;

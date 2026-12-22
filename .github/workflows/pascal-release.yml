@@ -1,8 +1,8 @@
-name: Pascal CUDA 12.9 Release
+name: Tesla P100 SM60 CUDA 12.9 Release
 
 on:
   push:
-    branches: [main]
+    branches: [sm60]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/sm60'
     name: Build ${{ matrix.os }} x64
     strategy:
       fail-fast: false
@@ -45,11 +45,11 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           python scripts/pascal-release.py build
-      - name: Check SM 6.1 device code, test tools and package runtime
+      - name: Check SM 6.0 device code, test tools and package runtime
         run: python scripts/pascal-release.py package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: pascal-${{ runner.os }}
+          name: p100-${{ runner.os }}
           path: release/llama-*
           if-no-files-found: error
           compression-level: 0
@@ -65,7 +65,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: pascal-*
+          pattern: p100-*
           merge-multiple: true
           path: assets
       - name: Create release with checksums
@@ -74,20 +74,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          linux=llama-pascal-cu129-linux-x64.tar.gz
-          windows=llama-pascal-cu129-windows-x64.zip
+          linux=llama-p100-sm60-cu129-linux-x64.tar.gz
+          windows=llama-p100-sm60-cu129-windows-x64.zip
           test -s "$linux" && tar -tzf "$linux" >/dev/null
           test -s "$windows" && unzip -tq "$windows"
           sha256sum "$linux" "$windows" > SHA256SUMS
-          tag="pascal-cu129-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          tag="p100-sm60-cu129-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
           cat > notes.md <<EOF_NOTES
-          NVIDIA Pascal SM 6.1 · CUDA 12.9.1 · x86-64 (AVX2)
+          NVIDIA Tesla P100 SM 6.0 · CUDA 12.9.1 · x86-64 (AVX2)
 
           Windows 和 Linux 压缩包均包含 CLI、服务器、基准测试、量化、困惑度工具及 CUDA 运行库。请保持解压后的目录结构，并安装支持 CUDA 12.9 的 NVIDIA 驱动。
           Linux 构建基于 Ubuntu 24.04。Windows 需要 Microsoft Visual C++ 2015–2022 x64 运行库。
+
+          运行 \`./test-p100\`（Linux）或 \`.\\test-p100.exe\`（Windows PowerShell）进行 P100 数值自检，无需下载模型。构建机仅运行主机端校验，未测量 GPU 性能。
 
           [使用说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/pascal.md) · [源码](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)
           EOF_NOTES
           gh release create "$tag" "$linux" "$windows" SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Pascal CUDA 12.9.1 · ${GITHUB_SHA:0:8}" --notes-file notes.md
+            --latest=false --title "Tesla P100 SM60 CUDA 12.9.1 · ${GITHUB_SHA:0:8}" --notes-file notes.md
