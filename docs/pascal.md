@@ -4,6 +4,15 @@
 Tesla P100 属于 6.0，无法使用这里的 SM 6.1 专用路径。可用
 `nvidia-smi --query-gpu=name,compute_cap --format=csv` 查看型号和计算能力。
 
+## 下载预编译包
+
+从 [Releases](https://github.com/jimmypury/llama.cpp-pascal-optimized/releases) 下载对应系统的压缩包和 `SHA256SUMS`。选择文件名中含有 `cu129` 的附件。
+Windows 使用 `windows-x64.zip`，Linux 使用 `linux-x64.tar.gz`。需要支持 AVX2 的 x86-64 CPU 及兼容 CUDA 12.9 的 NVIDIA 驱动。Linux 包基于 Ubuntu 24.04，需系统提供 OpenSSL 3 和 libgomp。Windows 需安装 Microsoft Visual C++ 2015–2022 x64 运行库。
+
+压缩包自带 CUDA Runtime 和 cuBLAS，无需安装开发工具包。解压整个目录，保留程序旁的动态库。进入解压目录后在 Linux 运行 `./llama-cli --list-devices`，在 Windows PowerShell 运行 `.\llama-cli.exe --list-devices` 检查显卡是否可见。下面示例中的 `./build-pascal/bin/` 相应换成解压目录。模型需单独下载。
+
+[Pascal CUDA 12.9 Release](https://github.com/jimmypury/llama.cpp-pascal-optimized/actions/workflows/pascal-release.yml) 在 main 更新时自动运行，纯文档改动除外。也可以选择 main 并点击 Run workflow。两端均通过编译、SM 6.1 机器码检查和帮助命令检查后，工作流会生成独立版本标签并发布两个压缩包及校验文件。托管构建机不执行 GPU 推理。
+
 ## 编译
 
 建议在 Linux 上使用 CUDA Toolkit 12.9、受其支持的 GCC 和 CMake。

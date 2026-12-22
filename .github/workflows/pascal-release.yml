@@ -1,0 +1,93 @@
+name: Pascal CUDA 12.9 Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pascal-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    name: Build ${{ matrix.os }} x64
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libssl-dev
+      - name: Install verified CUDA 12.9.1 components
+        run: python scripts/pascal-release.py install
+      - name: Compile Linux binaries
+        if: runner.os == 'Linux'
+        run: python scripts/pascal-release.py build
+      - name: Compile Windows binaries with Visual Studio 2022
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          python scripts/pascal-release.py build
+      - name: Check SM 6.1 device code, test tools and package runtime
+        run: python scripts/pascal-release.py package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pascal-${{ runner.os }}
+          path: release/llama-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish both platforms
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: pascal-*
+          merge-multiple: true
+          path: assets
+      - name: Create release with checksums
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          linux=llama-pascal-cu129-linux-x64.tar.gz
+          windows=llama-pascal-cu129-windows-x64.zip
+          test -s "$linux" && tar -tzf "$linux" >/dev/null
+          test -s "$windows" && unzip -tq "$windows"
+          sha256sum "$linux" "$windows" > SHA256SUMS
+          tag="pascal-cu129-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          cat > notes.md <<EOF_NOTES
+          NVIDIA Pascal SM 6.1 · CUDA 12.9.1 · x86-64 (AVX2)
+
+          Windows 和 Linux 压缩包均包含 CLI、服务器、基准测试、量化、困惑度工具及 CUDA 运行库。请保持解压后的目录结构，并安装支持 CUDA 12.9 的 NVIDIA 驱动。
+          Linux 构建基于 Ubuntu 24.04。Windows 需要 Microsoft Visual C++ 2015–2022 x64 运行库。
+
+          [使用说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/pascal.md) · [源码](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA)
+          EOF_NOTES
+          gh release create "$tag" "$linux" "$windows" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Pascal CUDA 12.9.1 · ${GITHUB_SHA:0:8}" --notes-file notes.md

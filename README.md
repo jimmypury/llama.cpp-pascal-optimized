@@ -3,7 +3,7 @@
 > **NVIDIA Pascal · SM 6.1 实验版**　[中文编译、运行和测试指南](docs/pascal.md)
 >
 > 基于官方 `2bd161d3`，移植 Turbo3 KV 缓存、PTQ1 三值矩阵运算和 Gated DeltaNet 内核。
-> GTX 10 系列和 Tesla P40 请用 CUDA 12.9 构建本仓库源码。下方的官方预编译包不含这些改动。
+> GTX 10 系列和 Tesla P40 可下载 [Windows 和 Linux 预编译包](https://github.com/jimmypury/llama.cpp-pascal-optimized/releases/latest)，或查看 [构建状态](https://github.com/jimmypury/llama.cpp-pascal-optimized/actions/workflows/pascal-release.yml)。下方的官方预编译包不含这些改动。
 > Turbo3 需要显式开启，低比特缓存可能影响输出质量。
 
 
