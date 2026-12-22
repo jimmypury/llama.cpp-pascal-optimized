@@ -7,6 +7,7 @@
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
 #include "quants.h"
+#include "ggml-quants.h"
 #include "ggml-threading.h"
 #include "unary-ops.h"
 #include "binary-ops.h"
@@ -215,6 +216,24 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+static void ggml_vec_dot_turbo3_f32(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    GGML_UNUSED(bs);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    GGML_ASSERT(nrc == 1 && n % QK_TURBO3 == 0);
+    const block_turbo3_0 * x = vx;
+    const float * y = vy;
+    float sum = 0.0f;
+    for (int i = 0; i < n; i += QK_TURBO3) {
+        float v[QK_TURBO3];
+        dequantize_row_turbo3_0(x + i/QK_TURBO3, v, QK_TURBO3);
+        for (int j = 0; j < QK_TURBO3; ++j) {
+            sum += v[j]*y[i+j];
+        }
+    }
+    *s = sum;
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
@@ -418,6 +437,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot                  = ggml_vec_dot_tq2_0_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
+    },
+    [GGML_TYPE_TURBO3_0] = {
+        .from_float   = (ggml_from_float_t) quantize_row_turbo3_0_ref,
+        .vec_dot      = ggml_vec_dot_turbo3_f32,
+        .vec_dot_type = GGML_TYPE_F32,
+        .nrows        = 1,
     },
     [GGML_TYPE_PTQ1_0] = {
         .from_float               = quantize_row_ptq1_0,

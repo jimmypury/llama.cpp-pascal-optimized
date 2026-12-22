@@ -19,6 +19,7 @@
 // CLI argument parsing
 //
 
+std::vector<int32_t> common_parse_kv_q8_layers(const std::string & value);
 ggml_type common_parse_kv_cache_type(const std::string & value);
 
 struct common_arg {

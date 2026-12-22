@@ -3671,6 +3671,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
 #endif // GGML_USE_MUSA
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (a->type == GGML_TYPE_PTQ1_0) {
+                    static const char * mode = getenv("GGML_CUDA_PTQ1_PASCAL_GEMV");
+                    return cc_dev == 610 && (!mode || strcmp(mode, "off") != 0) &&
+                           op->op == GGML_OP_MUL_MAT && op->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                           ggml_is_matrix(a) && ggml_is_matrix(b) && ggml_is_contiguous(a) && ggml_is_contiguous(op) &&
+                           a->ne[0] % 128 == 0 && a->ne[0] <= 98304 && b->ne[1] <= 65535 &&
+                           ggml_get_src_scale(op, 1) == nullptr;
+                }
+#endif
                 switch (a->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -3756,6 +3766,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return (
                            (
                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||
+                               op->type == GGML_TYPE_TURBO3_0 ||
                                op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_Q4_1 || op->type == GGML_TYPE_Q5_0 ||
                                op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_IQ4_NL) &&
                                (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16)
@@ -3795,6 +3806,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return true;
                 }
                 if (src0_type == GGML_TYPE_Q8_0 && src1_type == GGML_TYPE_F32) {
+                    return true;
+                }
+                if ((src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_TURBO3_0) ||
+                    (src0_type == GGML_TYPE_TURBO3_0 && src1_type == GGML_TYPE_F32)) {
                     return true;
                 }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_Q4_0) {

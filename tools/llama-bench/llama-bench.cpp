@@ -344,6 +344,7 @@ struct cmd_params {
     std::vector<int>                 n_depth;
     std::vector<int>                 n_batch;
     std::vector<int>                 n_ubatch;
+    std::vector<int32_t>             kv_q8_layers;
     std::vector<ggml_type>           type_k;
     std::vector<ggml_type>           type_v;
     std::vector<int>                 n_threads;
@@ -390,6 +391,7 @@ static const cmd_params cmd_params_defaults = {
     /* n_depth              */ { 0 },
     /* n_batch              */ { 2048 },
     /* n_ubatch             */ { 512 },
+    /* kv_q8_layers         */ {},
     /* type_k               */ { GGML_TYPE_F16 },
     /* type_v               */ { GGML_TYPE_F16 },
     /* n_threads            */ { common_cpu_get_num_math() },
@@ -464,6 +466,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -d, --n-depth <n>                                 (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
     printf("  -b, --batch-size <n>                              (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
     printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
+    printf("  --kv-q8-layers <list>                             pin full-attention K/V layers to q8_0 (e.g. 3,7,11-15)\n");
     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
     printf("  -ctv, --cache-type-v <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
     printf("  -t, --threads <n>                                 (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
@@ -623,6 +626,12 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.type_k.insert(params.type_k.end(), types.begin(), types.end());
+            } else if (arg == "--kv-q8-layers") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.kv_q8_layers = common_parse_kv_q8_layers(argv[i]);
             } else if (arg == "-ctv" || arg == "--cache-type-v") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -2295,6 +2304,8 @@ int llama_bench(int argc, char ** argv) {
             fprintf(stderr, "llama-bench: benchmark %d/%zu: starting\n", params_idx, params_count);
         }
         auto mparams = inst.to_llama_mparams();
+        mparams.kv_q8_layers = params.kv_q8_layers.data();
+        mparams.n_kv_q8_layers = params.kv_q8_layers.size();
         auto cparams = inst.to_llama_cparams();
 
         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||

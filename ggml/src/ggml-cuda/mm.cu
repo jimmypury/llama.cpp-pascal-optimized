@@ -9,6 +9,9 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "mmvq-ptq1-pascal.cuh"
+#endif
 #include "mm-small-k.cuh"
 
 #include <cctype>
@@ -432,10 +435,58 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void quantize_ptq1_pascal(const float * x, uint32_t * dst,
+        int k, int64_t stride, int pitch) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) return; // K is a multiple of 128: complete warps only.
+    const float v = x[int64_t(blockIdx.y)*stride + i];
+    const float amax = warp_reduce_max<32>(fabsf(v));
+    const float d = amax / 127.0f;
+    const int q = amax == 0.0f ? 0 : int(roundf(v / d));
+    ptq1_pascal_store_q8(dst, pitch, blockIdx.y, i, q, d);
+}
+
+void quantize_ptq1_pascal_cuda(const float * x, uint32_t * dst,
+        int k, int columns, int64_t stride, cudaStream_t stream) {
+    const ggml_cuda_kernel_launch_params launch(dim3((k+255)/256, columns, 1), dim3(256,1,1), 0, stream);
+    ggml_cuda_kernel_launch(quantize_ptq1_pascal, launch, x, dst, k, stride, ptq1_pascal_pitch(k));
+}
+
+static void ggml_cuda_mul_mat_ptq1_pascal(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    const int k = w->ne[0], rows = w->ne[1], columns = x->ne[1];
+    static const bool use_mmq = [] {
+        const char * s = getenv("GGML_CUDA_PTQ1_PASCAL_MMQ");
+        if (!s || !strcmp(s, "auto") || !strcmp(s, "on")) return true;
+        if (!strcmp(s, "off")) return false;
+        GGML_ABORT("GGML_CUDA_PTQ1_PASCAL_MMQ must be auto, off or on");
+    }();
+    // Each shared-memory tile reads a full pair of 128-value blocks.
+    if (use_mmq && columns > 4 && k % 256 == 0 && !w->view_src && ggml_is_contiguous(x) &&
+        ggml_cuda_highest_compiled_arch(610) >= GGML_CUDA_CC_DP4A && ggml_cuda_info().devices[ctx.device].smpbo >= 48*1024) {
+        ggml_cuda_mul_mat_q(ctx, w, x, nullptr, dst, nullptr);
+        return;
+    }
+    ggml_cuda_pool_alloc<uint32_t> a(ctx.pool(), ptq1_pascal_bytes(k, columns)/sizeof(uint32_t));
+    quantize_ptq1_pascal_cuda((const float *) x->data, a.get(), k, columns, x->nb[1]/sizeof(float), ctx.stream());
+    ptq1_pascal_launch(ptq1_pascal_select(k), (const block_ptq1_0 *) w->data, a.get(), (float *) dst->data,
+        k, rows, columns, w->nb[1]/sizeof(block_ptq1_0), dst->nb[1]/sizeof(float), {}, ctx.stream());
+}
+#endif
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (src0->type == GGML_TYPE_PTQ1_0) {
+        ggml_cuda_mul_mat_ptq1_pascal(ctx, dst);
+        return false;
+    }
+#endif
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;

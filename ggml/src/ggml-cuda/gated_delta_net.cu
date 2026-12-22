@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gdn-chunk-pascal.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
@@ -432,7 +433,38 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
     };
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static int pascal_gdn_tile(int device, int64_t width, int64_t tokens) {
+    if (ggml_cuda_info().devices[device].cc != 610 || tokens < 16) return 0;
+    static const int stage = [] {
+        const char * s = getenv("GGML_CUDA_GDN_PASCAL");
+        if (!s || !strcmp(s, "auto")) return 0;
+        if (!strcmp(s, "off")) return -1;
+        if (!strcmp(s, "staged")) return 1;
+        GGML_ABORT("GGML_CUDA_GDN_PASCAL must be auto, off or staged");
+    }();
+    if (stage < 0) return 0;
+    static const int chunk = [] {
+        const char * s = getenv("GGML_CUDA_GDN_PASCAL_CHUNK");
+        if (!s || !strcmp(s, "auto") || !strcmp(s, "off")) return 0;
+        if (!strcmp(s, "16")) return 16;
+        if (!strcmp(s, "32")) return 32;
+        GGML_ABORT("GGML_CUDA_GDN_PASCAL_CHUNK must be auto, off, 16 or 32");
+    }();
+    if (width == 128 && chunk && tokens <= int64_t(chunk)*65535) return chunk;
+    if (stage && (width == 32 || width == 64 || width == 128)) return 1;
+    return width == 128 && tokens >= 64 ? 1 : 0;
+}
+#endif
+
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Staged kernels consume the already normalized graph inputs.
+    if (!dst->src[6] && dst->src[0]->type == GGML_TYPE_F32 &&
+        pascal_gdn_tile(device, dst->src[2]->ne[0], dst->src[2]->ne[2])) {
+        return false;
+    }
+#endif
     const ggml_tensor * v = dst->src[2];
     if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
         return false;
@@ -537,6 +569,50 @@ static void ggml_cuda_op_gated_delta_net_t(
     }
 
     const ggml_tensor * src_pend  = dst->src[6];
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (std::is_same_v<T, float>) {
+        const int tile = (kda || pro || src_pend) ? 0 : pascal_gdn_tile(ctx.device, S_v, n_tokens);
+        if (tile == 1) {
+            const auto stage = [&](auto width, auto keep) {
+                constexpr int D = decltype(width)::value;
+                ggml_cuda_kernel_launch(gated_delta_net_pascal<D,4,16,decltype(keep)::value>,
+                    ggml_cuda_kernel_launch_params(dim3(H,n_seqs,D/16),dim3(32,4),0,stream),
+                    q_d,k_d,v_d,g_d,b_d,s_d,dst_d,state_d,H,n_tokens,n_seqs,
+                    sq1,sq2,sq3,sv1,sv2,sv3,sb1,sb2,sb3,init_fastdiv_values(neqk1),init_fastdiv_values(rq3),
+                    scale,state_slot_stride,K);
+            };
+            const auto launch = [&](auto d) {
+                if (keep_rs) stage(d, std::true_type{});
+                else         stage(d, std::false_type{});
+            };
+            if (S_v == 32) return launch(std::integral_constant<int,32>{});
+            if (S_v == 64) return launch(std::integral_constant<int,64>{});
+            return launch(std::integral_constant<int,128>{});
+        }
+        if (tile > 1) {
+            const auto chunk = [&](auto width, auto keep) {
+                constexpr int C = decltype(width)::value;
+                const int chunks = (n_tokens+C-1)/C;
+                ggml_cuda_pool_alloc<float> work(ctx.pool(), size_t(H)*n_seqs*chunks*gdn_chunk_layout<C>::floats);
+                ggml_cuda_kernel_launch(gdn_chunk_prepare<C,false>,
+                    ggml_cuda_kernel_launch_params(dim3(H,n_seqs,chunks),dim3(128),0,stream),
+                    q_d,k_d,v_d,g_d,b_d,work.get(),int(H),int(n_tokens),chunks,
+                    sq1,sq2,sq3,sv1,sv2,sv3,sb1,sb2,sb3,init_fastdiv_values(neqk1),init_fastdiv_values(rq3),
+                    ggml_cuda_gdn_norm{});
+                ggml_cuda_kernel_launch(gdn_chunk_apply<C,16,decltype(keep)::value>,
+                    ggml_cuda_kernel_launch_params(dim3(H,n_seqs,8),dim3(128),0,stream),
+                    work.get(),s_d,dst_d,state_d,int(H),int(n_tokens),chunks,state_slot_stride,K,scale);
+            };
+            const auto launch = [&](auto n) {
+                if (keep_rs) chunk(n, std::true_type{});
+                else         chunk(n, std::false_type{});
+            };
+            if (tile == 16) return launch(std::integral_constant<int,16>{});
+            return launch(std::integral_constant<int,32>{});
+        }
+    }
+#endif
 
     gdn_replay_args rep = {};
     if (src_pend) {

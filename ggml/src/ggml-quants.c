@@ -2,6 +2,7 @@
 #include "ggml-common.h"
 
 #include "ggml-quants.h"
+#include "ggml-turbo3.h"
 #include "ggml-impl.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
@@ -34,6 +35,25 @@ static inline int best_index_iq4nl(const float * GGML_RESTRICT mid, float x) {
 }
 
 // reference implementation for deterministic creation of model files
+
+void quantize_row_turbo3_0_ref(const float * x, block_turbo3_0 * y, int64_t k) {
+    assert(k % QK_TURBO3 == 0);
+    for (int64_t i = 0; i < k/QK_TURBO3; ++i) {
+        const float scale = turbo3_pack(x + i*QK_TURBO3, y + i);
+        y[i].d = GGML_FP32_TO_FP16(scale);
+    }
+}
+
+void dequantize_row_turbo3_0(const block_turbo3_0 * x, float * y, int64_t k) {
+    assert(k % QK_TURBO3 == 0);
+    for (int64_t i = 0; i < k/QK_TURBO3; ++i) {
+        const float scale = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_TURBO3; ++j) {
+            y[i*QK_TURBO3 + j] = scale * turbo3_centroid(turbo3_index(x+i, j));
+        }
+    }
+}
+
 void quantize_row_q1_0_ref(const float * GGML_RESTRICT x, block_q1_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK1_0;
 
@@ -5722,6 +5742,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                         return false;
                     }
                 }
+            } break;
+        case GGML_TYPE_TURBO3_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_turbo3_0, data, nb);
             } break;
         case GGML_TYPE_Q1_0:
             {

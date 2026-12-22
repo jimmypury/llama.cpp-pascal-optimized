@@ -357,6 +357,9 @@ extern "C" {
         void * progress_callback_user_data;
 
         // override key-value pairs of the model meta data
+        const int32_t * kv_q8_layers; // Full-attention layer indices, copied at model creation
+        size_t n_kv_q8_layers;
+
         const struct llama_model_kv_override * kv_overrides;
 
         // Keep the booleans together to avoid misalignment during copy-by-value.

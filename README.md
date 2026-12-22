@@ -1,5 +1,12 @@
 # llama.cpp
 
+> **NVIDIA Pascal · SM 6.1 实验版**　[中文编译、运行和测试指南](docs/pascal.md)
+>
+> 基于官方 `2bd161d3`，移植 Turbo3 KV 缓存、PTQ1 三值矩阵运算和 Gated DeltaNet 内核。
+> GTX 10 系列和 Tesla P40 请用 CUDA 12.9 构建本仓库源码。下方的官方预编译包不含这些改动。
+> Turbo3 需要显式开启，低比特缓存可能影响输出质量。
+
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">

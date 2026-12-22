@@ -278,12 +278,37 @@ struct handle_model_result {
     std::string preset_path;
 };
 
+std::vector<int32_t> common_parse_kv_q8_layers(const std::string & value) {
+    std::vector<int32_t> layers;
+    std::stringstream input(value);
+    std::string part;
+    if (value.empty() || value.back() == ',') throw std::invalid_argument("--kv-q8-layers: empty layer list or entry");
+    while (std::getline(input, part, ',')) {
+        const auto dash = part.find('-');
+        const auto parse = [](const std::string & s) -> int32_t {
+            if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos)
+                throw std::invalid_argument("--kv-q8-layers: expected nonnegative layer index");
+            const unsigned long n = std::stoul(s);
+            if (n > 65535) throw std::invalid_argument("--kv-q8-layers: layer index exceeds 65535");
+            return int32_t(n);
+        };
+        const int32_t first = parse(part.substr(0, dash));
+        const int32_t last = dash == std::string::npos ? first : parse(part.substr(dash + 1));
+        if (last < first) throw std::invalid_argument("--kv-q8-layers: descending range");
+        for (int32_t il = first; il <= last; ++il) layers.push_back(il);
+    }
+    std::sort(layers.begin(), layers.end());
+    layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+    return layers;
+}
+
 const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_F32,
     GGML_TYPE_F16,
     GGML_TYPE_BF16,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q8_0,
+    GGML_TYPE_TURBO3_0,
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1,
     GGML_TYPE_IQ4_NL,
@@ -1756,6 +1781,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-max-mib"}, "N",
+        "maximum automatic context checkpoint capture in MiB (-1: inherit --cache-ram, 0: disable capture); independent of the host prompt-cache budget",
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("checkpoint-max-mib must be -1 or non-negative");
+            }
+            params.checkpoint_max_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_MAX_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -2526,6 +2561,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.no_host = true;
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
+    add_opt(common_arg(
+        {"--kv-q8-layers"}, "LIST",
+        "keep K/V of selected full-attention layers at q8_0; zero-based model indices, comma-separated indices or inclusive ranges (e.g. 3,7,11-15); recurrent/SWA layers are rejected; fixed cache types only",
+        [](common_params & params, const std::string & value) {
+            params.kv_q8_layers = common_parse_kv_q8_layers(value);
+        }
+    ).set_env("LLAMA_ARG_KV_Q8_LAYERS"));
     add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(

@@ -1579,6 +1579,13 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+    if (params.n_kv_q8_layers) {
+        if (!params.kv_q8_layers) {
+            throw std::invalid_argument("missing kv_q8_layers");
+        }
+        kv_q8_layers.assign(params.kv_q8_layers, params.kv_q8_layers + params.n_kv_q8_layers);
+        this->params.kv_q8_layers = kv_q8_layers.data();
+    }
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -3305,6 +3312,8 @@ llama_model_params llama_model_default_params() {
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
+        /*.kv_q8_layers               =*/ nullptr,
+        /*.n_kv_q8_layers             =*/ 0,
         /*.kv_overrides                =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,

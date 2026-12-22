@@ -4,6 +4,7 @@
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "fattn-common.cuh"
+#include "fattn-turbo3-decode.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
@@ -879,6 +880,7 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
+    BEST_FATTN_KERNEL_TURBO3  = 150,
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
@@ -918,6 +920,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
     if (ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    if (K->type == GGML_TYPE_TURBO3_0 || V->type == GGML_TYPE_TURBO3_0) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const int64_t d = Q->ne[0];
+        if (K->type == V->type && Q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            (d == 128 || d == 256 || d == 512) && K->ne[0] == d && V->ne[0] == d &&
+            K->ne[2] == V->ne[2] && Q->ne[2] % K->ne[2] == 0 &&
+            Q->ne[3] == K->ne[3] && Q->ne[3] == V->ne[3] &&
+            Q->nb[0] == sizeof(float) && Q->nb[1] % 8 == 0 && Q->nb[2] % 8 == 0 && Q->nb[3] % 8 == 0 &&
+            !kv_rows && !ggml_flash_attn_ext_has_bias(dst) &&
+            (!mask || (mask->type == GGML_TYPE_F16 && mask->ne[2] == 1))) {
+            return BEST_FATTN_KERNEL_TURBO3;
+        }
+#endif
         return BEST_FATTN_KERNEL_NONE;
     }
 
@@ -1211,6 +1229,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_TURBO3:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1224,6 +1243,15 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+        case BEST_FATTN_KERNEL_TURBO3:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            switch (dst->src[0]->ne[0]) {
+                case 128: return dispatch_turbo3<128>(ctx, dst);
+                case 256: return dispatch_turbo3<256>(ctx, dst);
+                case 512: return dispatch_turbo3<512>(ctx, dst);
+            }
+#endif
+            GGML_ABORT("unsupported Turbo3 attention shape");
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:

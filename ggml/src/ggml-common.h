@@ -311,6 +311,14 @@ typedef struct {
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
 
 // Same trit packing as TQ1_0, with one scale per 128 weights instead of per 256
+#define QK_TURBO3 32
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_TURBO3 / 4];
+    uint8_t signs[QK_TURBO3 / 8];
+} block_turbo3_0;
+static_assert(sizeof(block_turbo3_0) == 14, "wrong turbo3_0 block size/padding");
+
 #define QK_PTQ1_0 128
 typedef struct {
     uint8_t qs[(QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5]; // 5 elements per byte (3^5 = 243 < 256)

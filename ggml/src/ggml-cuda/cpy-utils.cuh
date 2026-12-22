@@ -2,6 +2,7 @@
 
 #include "ggml-common.h"
 #include "convert.cuh"
+#include "../ggml-turbo3.h"
 
 static __device__ __forceinline__ int best_index_int8(int n, const int8_t * val, float x) {
     if (x <= val[0]) return 0;
@@ -12,6 +13,11 @@ static __device__ __forceinline__ int best_index_int8(int n, const int8_t * val,
         if (x < val[mav]) mu = mav; else ml = mav;
     }
     return x - val[mu-1] < val[mu] - x ? mu-1 : mu;
+}
+
+
+static __device__ void quantize_f32_turbo3_block(const float * x, block_turbo3_0 * y) {
+    y->d = __float2half(turbo3_pack(x, y));
 }
 
 static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, block_q4_0 * __restrict__ y) {

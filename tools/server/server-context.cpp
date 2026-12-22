@@ -2984,6 +2984,30 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        // Reject an oversized capture before evicting any existing checkpoint.
+        const int32_t limit_mib = params_base.checkpoint_max_mib < 0
+            ? params_base.cache_ram_mib : params_base.checkpoint_max_mib;
+        if (limit_mib == 0) {
+            return;
+        }
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto & cur = *ckpt;
+        if (limit_mib > 0) {
+            const uint64_t limit = uint64_t(limit_mib) * 1024 * 1024;
+            const size_t tgt = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const size_t dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0;
+            if (tgt > limit || dft > limit - tgt) {
+                SLT_TRC(slot, "skipping checkpoint larger than %d MiB\n", limit_mib);
+                return;
+            }
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+            if (cur.data_spec.size() > limit - tgt - dft) {
+                return;
+            }
+        } else {
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
+
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
@@ -3035,9 +3059,6 @@ private:
             }
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
-        auto & cur = *ckpt;
-
         cur.id_task = id_task;
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
@@ -3047,8 +3068,6 @@ private:
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 

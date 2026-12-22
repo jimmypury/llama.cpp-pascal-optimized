@@ -285,6 +285,23 @@ static void test(void) {
 
     std::vector<std::string> argv;
 
+    // Large paired MTP checkpoints must not enlarge the displaced host cache.
+    {
+        common_params checkpoint_params;
+        argv = {"binary_name", "--cache-ram", "64", "--checkpoint-max-mib", "192"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), checkpoint_params, LLAMA_EXAMPLE_SERVER));
+        assert(checkpoint_params.cache_ram_mib == 64);
+        assert(checkpoint_params.checkpoint_max_mib == 192);
+        for (const auto & value : {"-1", "0"}) {
+            common_params limit_params;
+            argv = {"binary_name", "--checkpoint-max-mib", value};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), limit_params, LLAMA_EXAMPLE_SERVER));
+            assert(limit_params.checkpoint_max_mib == std::stoi(value));
+        }
+        argv = {"binary_name", "--checkpoint-max-mib", "-2"};
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), checkpoint_params, LLAMA_EXAMPLE_SERVER));
+    }
+
     printf("test-arg-parser: test invalid usage\n\n");
 
     // missing value

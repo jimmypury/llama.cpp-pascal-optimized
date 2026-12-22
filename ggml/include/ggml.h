@@ -261,7 +261,8 @@ extern "C" {
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        GGML_TYPE_TURBO3_0 = 144, // local KV cache format, 3.5 bits per value
+        GGML_TYPE_COUNT   = 145,
     };
 
     // [TAG_GGML_PREC]

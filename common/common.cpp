@@ -2215,6 +2215,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.devices = params.devices.data();
     }
 
+    mparams.kv_q8_layers   = params.kv_q8_layers.data();
+    mparams.n_kv_q8_layers = params.kv_q8_layers.size();
     mparams.n_gpu_layers    = params.n_gpu_layers;
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;

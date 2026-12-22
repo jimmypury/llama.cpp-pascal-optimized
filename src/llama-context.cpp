@@ -4973,6 +4973,31 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
+    if ((params.type_k == GGML_TYPE_TURBO3_0 || params.type_v == GGML_TYPE_TURBO3_0) &&
+        (params.type_k != params.type_v || model->hparams.is_mla())) {
+        LLAMA_LOG_ERROR("%s: Turbo3 requires separate K/V caches with -ctk turbo3 -ctv turbo3\n", __func__);
+        return nullptr;
+    }
+
+    if (!model->kv_q8_layers.empty()) {
+        if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        }
+        if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED ||
+            ggml_needs_scale(params.type_k) || ggml_needs_scale(params.type_v) || model->hparams.is_mla()) {
+            LLAMA_LOG_ERROR("%s: --kv-q8-layers requires -fa on and non-scaled separate K/V caches\n", __func__);
+            return nullptr;
+        }
+        const auto & hp = model->hparams;
+        for (int32_t il : model->kv_q8_layers) {
+            if (il < 0 || uint32_t(il) >= hp.n_layer() || !hp.has_kv(il) || hp.is_recr(il) || hp.is_swa(il) ||
+                hp.n_embd_head_k(il) % 32 || hp.n_embd_head_v(il) % 32) {
+                LLAMA_LOG_ERROR("%s: layer %d cannot use a full-attention Q8 cache\n", __func__, il);
+                return nullptr;
+            }
+        }
+    }
+
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;
     // Direct cache consumers do not use the shared attention scaling helpers.
     if (fp8_cache && (model->hparams.is_mla() ||

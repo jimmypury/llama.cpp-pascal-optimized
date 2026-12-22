@@ -1692,6 +1692,49 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     }
 }
 
+// Two PTQ1 blocks per K tile, eight lanes per block. Store decoded trits
+// and replicated scales in the same staggered SRAM layout as Q8_0.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_ptq1_0(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+    static_assert(MMQ_ITER_K == 2*QK_PTQ1_0, "expected two PTQ1 blocks");
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int pitch = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+    constexpr int pow3[5] = {1, 3, 9, 27, 81};
+
+    const int lane = threadIdx.x % 8;
+    const int kb = (threadIdx.x / 8) % 2;
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps*warp_size/16) {
+        const int i = i0 + tid/16;
+        const int src_i = fallback ? min(i, i_max) : i;
+        const auto * b = (const block_ptq1_0 *) x + src_i*stride + kbx0 + kb;
+        int * row = x_tile + i*pitch + kb*32;
+        if (lane < 6) {
+            const int packed = get_int_b4(b->qs, lane);
+            const int base = lane < 4 ? lane : 20 + (lane - 4);
+            const int step = lane < 4 ? 4 : 2;
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {
+                row[base + t*step] = __vsub4(ggml_cuda_tq1_0_digits4(packed, pow3[t]), 0x01010101);
+            }
+        } else if (lane == 6) {
+            const uint32_t qh = uint32_t(b->qh[0]) | (uint32_t(b->qh[1]) << 8);
+            const int packed = qh | (((qh & 0xff)*3 & 0xff) << 16) | (((qh >> 8)*3 & 0xff) << 24);
+            row[30] = __vsub4(ggml_cuda_tq1_0_digits4(packed, 1), 0x01010101);
+            row[31] = __vsub4(ggml_cuda_tq1_0_digits4(packed, 9), 0x01010101);
+        }
+        if (lane < 4) {
+            float * scales = (float *) (x_tile + i*pitch + 2*MMQ_TILE_NE_K);
+            scales[4*kb + lane + (staggered ? (i/8)%4 : 0)] = b->d;
+        }
+    }
+}
+
 // Unpack TQ1_0 trits into Q8_0 SRAM layout (256 weights/block = MMQ_ITER_K).
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_tq1_0(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {

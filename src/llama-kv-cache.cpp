@@ -260,8 +260,12 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        const bool q8 = !is_indexer && std::find(model.kv_q8_layers.begin(), model.kv_q8_layers.end(), int32_t(il)) != model.kv_q8_layers.end();
+        if (q8) {
+            LLAMA_LOG_INFO("%s: --kv-q8-layers layer %u: K=q8_0 V=q8_0\n", __func__, il);
+        }
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, q8 ? GGML_TYPE_Q8_0 : type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, q8 ? GGML_TYPE_Q8_0 : type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -300,6 +304,18 @@ llama_kv_cache::llama_kv_cache(
             map_layer_ids[il] = map_layer_ids[il_reuse];
 
             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
+        }
+    }
+
+    if (!is_indexer) {
+        for (int32_t il : model.kv_q8_layers) {
+            const auto it = map_layer_ids.find(il);
+            if (it != map_layer_ids.end()) {
+                const auto & layer = layers[it->second];
+                if (!layer.k || !layer.v || layer.k->type != GGML_TYPE_Q8_0 || layer.v->type != GGML_TYPE_Q8_0) {
+                    throw std::runtime_error("--kv-q8-layers conflicts with a shared cache layer");
+                }
+            }
         }
     }
 
