@@ -11,13 +11,15 @@ Windows 使用 `windows-x64.zip`，Linux 使用 `linux-x64.tar.gz`。需要支�
 
 压缩包自带 CUDA Runtime 和 cuBLAS，无需安装开发工具包。解压整个目录，保留程序旁的动态库。进入解压目录后在 Linux 运行 `./llama-cli --list-devices`，在 Windows PowerShell 运行 `.\llama-cli.exe --list-devices` 检查显卡是否可见。下面示例中的 `./build-pascal/bin/` 相应换成解压目录。模型需单独下载。
 
-[Pascal CUDA 12.9 Release](https://github.com/jimmypury/llama.cpp-pascal-optimized/actions/workflows/pascal-release.yml) 在 sm60 更新时自动运行，纯文档改动除外。也可以选择 sm60 并点击 Run workflow。两端均通过编译、SM 6.0 机器码检查、主机端解量化校验和帮助命令检查后，工作流会生成以 `p100-sm60-cu129-` 开头的版本标签并发布两个压缩包及校验文件。托管构建机不执行 GPU 推理。
+[Pascal CUDA 12.9 Release](https://github.com/jimmypury/llama.cpp-pascal-optimized/actions/workflows/pascal-release.yml) 在 sm60 更新时自动运行，纯文档改动除外。也可以选择 sm60 并点击 Run workflow。两端均通过编译、SM 6.0 机器码检查、主机端分块点积校验和帮助命令检查后，工作流会生成以 `p100-sm60-cu129-` 开头的版本标签并发布两个压缩包及校验文件。托管构建机不执行 GPU 推理。
 
 ## 真机自检和性能对比
 
-解压后在 Linux 运行 `./test-p100`，在 Windows PowerShell 运行 `.\test-p100.exe`。无需模型。测试在 GPU 上执行六种权重的矩阵运算，并与 CPU 结果比对，包括有填充的输入列和跨越临时缓冲区边界的 PTQ1 矩阵。成功会打印 `P100 graph computations passed`。退出码 77 表示跳过，请检查 NVIDIA 驱动及 `CUDA_VISIBLE_DEVICES`。加 `--host` 只检查权重解码。
+解压后在 Linux 运行 `./test-p100`，在 Windows PowerShell 运行 `.\test-p100.exe`。无需模型。测试在 GPU 上执行 11 种权重的矩阵运算，并与 CPU 结果比对，覆盖非紧密排列的输入列、MoE 跳过槽位、重复专家及跨越临时缓冲区边界的 PTQ1 矩阵。成功会打印 `P100 graph computations passed`。退出码 77 表示跳过，请检查 NVIDIA 驱动及 `CUDA_VISIBLE_DEVICES`。加 `--host` 仅在 CPU 上运行内核共用的解码和点积计算，无法验证 GPU 调度。
 
-GP100 支持双路 FP16 运算，缺少 DP4A 指令。对 Q4_0、Q8_0、Q4_K、Q5_K、Q6_K 和 PTQ1_0 的常规稠密矩阵，当输入为 1 至 4 列 FP32 时，每个 warp 计算一行，解码出的权重在列间复用，直接读取激活值并以 FP32 累加，省去激活量化和临时 Q8 缓冲区。其他布局及融合算子可能使用原有路径。
+GP100 支持双路 FP16 运算，缺少 DP4A 指令。本版整合了 `sm60_gemini` 中的分块解码。对 Q4_0、Q4_1、Q5_0、Q5_1、Q8_0、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K 和 PTQ1_0 的普通稠密矩阵，1 至 8 列 FP32 输入可以共用解码后的权重。直接读取激活值并以 FP32 累加，省去临时 Q8 缓冲区。输出不超过 1024 行、每行至少 4 个量化块时，内核用四个 warp 合算一行，其他情况用一个 warp。求和顺序会影响浮点舍入。
+
+对于上述 Q 系列格式，MoE 可以直接按专家 ID 读取权重，最多处理 8 个 token，ID 为 -1 的位置输出零。PTQ1 只用于稠密矩阵。带显式缩放的 MoE 和特殊布局保留原有调度。P100 在使用 FP32 cuBLAS 转换大型连续二维量化权重时按行分块，目标缓冲区大小为 512 MiB，不限制模型的总显存。
 
 在解压目录下用同一模型比较两次的 `tg128`（逐词生成）和 `pp512`（提示处理）。先确认日志显示模型已卸载到 P100。以下是 Linux 示例，Windows 可在 PowerShell 用 `$env:GGML_CUDA_P100_GEMV="off"` 关闭专用解码，删除该环境变量即可恢复。
 
@@ -113,7 +115,7 @@ done
 | 功能 | 适用条件和调试开关 |
 |---|---|
 | Turbo3 | CUDA 直接读取压缩块，预填充和解码共用寄存器内核。`GGML_CUDA_T3_DECODE_TILE` 支持 `auto`、`scalar`、`warp1`、`warp4`。 |
-| PTQ1 | 仅针对已有 PTQ1_0 三值权重的稠密矩阵。超过 4 列时分块解码权重并调用 cuBLAS SGEMM，单个 FP32 权重缓冲区最多 64 MiB。普通 Q4/Q8 权重不会自动转换。`GGML_CUDA_PTQ1_PASCAL_GEMV=off` 关闭 PTQ1 CUDA 路径。 |
+| PTQ1 | 仅针对已有 PTQ1_0 三值权重的稠密矩阵。超过 8 列时分块解码权重并调用 cuBLAS SGEMM，单个 FP32 权重缓冲区最多 64 MiB。普通 Q4/Q8 权重不会自动转换。`GGML_CUDA_PTQ1_PASCAL_GEMV=off` 关闭 PTQ1 CUDA 路径。 |
 | Gated DeltaNet | SM 6.0 的 FP32 标量门控、宽度 128、至少 64 个 token 时自动启用分段计算。`GGML_CUDA_GDN_PASCAL` 支持 `auto`、`off`、`staged`。实验性分块可设置 `GGML_CUDA_GDN_PASCAL_CHUNK=16` 或 `32`，会增加工作区用量。 |
 
 ## 来源及兼容性
