@@ -15,6 +15,7 @@
 #include "mm-small-k.cuh"
 
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 
 static __global__ void k_compute_batched_ptrs(
@@ -453,9 +454,8 @@ void quantize_ptq1_pascal_cuda(const float * x, uint32_t * dst,
     ggml_cuda_kernel_launch(quantize_ptq1_pascal, launch, x, dst, k, stride, ptq1_pascal_pitch(k));
 }
 
-static void ggml_cuda_mul_mat_ptq1_pascal(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * w = dst->src[0];
-    const ggml_tensor * x = dst->src[1];
+static void ggml_cuda_mul_mat_ptq1_pascal(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
+        const ggml_tensor * x, ggml_tensor * dst, ptq1_pascal_fusion fusion) {
     const int k = w->ne[0], rows = w->ne[1], columns = x->ne[1];
     static const bool use_mmq = [] {
         const char * s = getenv("GGML_CUDA_PTQ1_PASCAL_MMQ");
@@ -464,7 +464,7 @@ static void ggml_cuda_mul_mat_ptq1_pascal(ggml_backend_cuda_context & ctx, ggml_
         GGML_ABORT("GGML_CUDA_PTQ1_PASCAL_MMQ must be auto, off or on");
     }();
     // Each shared-memory tile reads a full pair of 128-value blocks.
-    if (use_mmq && columns > 4 && k % 256 == 0 && !w->view_src && ggml_is_contiguous(x) &&
+    if (use_mmq && !fusion.gate && !fusion.bias && columns > 4 && k % 256 == 0 && !w->view_src && ggml_is_contiguous(x) &&
         ggml_cuda_highest_compiled_arch(610) >= GGML_CUDA_CC_DP4A && ggml_cuda_info().devices[ctx.device].smpbo >= 48*1024) {
         ggml_cuda_mul_mat_q(ctx, w, x, nullptr, dst, nullptr);
         return;
@@ -472,9 +472,74 @@ static void ggml_cuda_mul_mat_ptq1_pascal(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_pool_alloc<uint32_t> a(ctx.pool(), ptq1_pascal_bytes(k, columns)/sizeof(uint32_t));
     quantize_ptq1_pascal_cuda((const float *) x->data, a.get(), k, columns, x->nb[1]/sizeof(float), ctx.stream());
     ptq1_pascal_launch(ptq1_pascal_select(k), (const block_ptq1_0 *) w->data, a.get(), (float *) dst->data,
-        k, rows, columns, w->nb[1]/sizeof(block_ptq1_0), dst->nb[1]/sizeof(float), {}, ctx.stream());
+        k, rows, columns, w->nb[1]/sizeof(block_ptq1_0), dst->nb[1]/sizeof(float), fusion, ctx.stream());
 }
 #endif
+
+bool ggml_cuda_try_fuse_ptq1_pascal(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
+        const ggml_tensor * up_bias, const ggml_tensor * gate_bias, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const ggml_tensor * w = up->src[0];
+    const ggml_tensor * x = up->src[1];
+    const auto & device = ggml_cuda_info().devices[ctx.device];
+    if (w->type != GGML_TYPE_PTQ1_0 || device.cc != GGML_CUDA_CC_DP4A ||
+            up->op != GGML_OP_MUL_MAT || up->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+            dst->type != GGML_TYPE_F32 || !ggml_are_same_shape(up, dst) || !ggml_is_contiguous(dst) ||
+            !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_contiguous(w) ||
+            x->ne[1] < 1 || x->ne[1] > 4 || x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) ||
+            w->ne[0] % QK_PTQ1_0 || w->ne[0] > 98304 || w->ne[1] > INT_MAX - 4 ||
+            ggml_get_src_scale(up, 0) || ggml_get_src_scale(up, 1) ||
+            ggml_cuda_tensors_overlap(dst, w) || ggml_cuda_tensors_overlap(dst, x)) {
+        return false;
+    }
+    // The epilogue indexes bias by row only. Never read a broadcast or
+    // aliased bias through the read-only cache while writing the result.
+    for (const auto * bias : { up_bias, gate_bias }) {
+        if (bias && (x->ne[1] != 1 || bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+                     !ggml_are_same_shape(bias, dst) || ggml_cuda_tensors_overlap(dst, bias))) {
+            return false;
+        }
+    }
+    ptq1_pascal_fusion fusion{};
+    fusion.bias = up_bias ? static_cast<const float *>(up_bias->data) : nullptr;
+    if (gate) {
+        // ggml_cuda_can_fuse already checked gate order, shape, strides and
+        // the GLU variant. The PTQ1 OAI epilogue has fixed alpha and limit.
+        if (gate->type != GGML_TYPE_F32 || gate->src[1] != x ||
+                ggml_get_src_scale(gate, 0) || ggml_get_src_scale(gate, 1) ||
+                ggml_cuda_tensors_overlap(dst, gate->src[0])) {
+            return false;
+        }
+        fusion.op = ggml_get_glu_op(dst);
+        fusion.limit = ggml_get_op_params_f32(dst, 3);
+        if (fusion.op == GGML_GLU_OP_SWIGLU_OAI &&
+                (ggml_get_op_params_f32(dst, 2) != 1.702f || fusion.limit != 7.0f)) {
+            return false;
+        }
+        fusion.gate = static_cast<const block_ptq1_0 *>(gate->src[0]->data);
+        fusion.gate_bias = gate_bias ? static_cast<const float *>(gate_bias->data) : nullptr;
+    }
+    const auto cfg = ptq1_pascal_select(w->ne[0]);
+    const size_t shared = size_t(cfg.rows) * (w->ne[0]/QK_PTQ1_0) * sizeof(float) * (gate ? 2 : 1);
+    if (shared > device.smpbo) {
+        return false;
+    }
+    ggml_cuda_mul_mat_ptq1_pascal(ctx, w, x, dst, fusion);
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, up, gate, up_bias, gate_bias, dst);
+    return false;
+#endif
+}
+
+bool ggml_cuda_pascal_mmq_enabled() {
+    static const bool enabled = [] {
+        const char * mode = getenv("GGML_CUDA_PASCAL_MMQ");
+        return mode && strcmp(mode, "on") == 0;
+    }();
+    return enabled;
+}
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
@@ -483,7 +548,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (src0->type == GGML_TYPE_PTQ1_0) {
-        ggml_cuda_mul_mat_ptq1_pascal(ctx, dst);
+        ggml_cuda_mul_mat_ptq1_pascal(ctx, src0, src1, dst, {});
         return false;
     }
 #endif

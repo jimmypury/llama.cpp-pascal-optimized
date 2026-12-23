@@ -866,6 +866,14 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
          tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
          k_chunks <= config.occupancy * tiles_nwaves);
 
+#else
+    // Keep the existing DP4A tiling unless explicitly tuning a dense SM 6.1
+    // multiplication. The Stream-K work counter has a 30-bit limit.
+    constexpr bool pascal_stream_k = !has_fusion && ggml_cuda_mmq_get_config_pascal_dp4a(type, J, fallback).stream_k;
+    const bool force_tiling = pascal_stream_k && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_DP4A &&
+        (cc != GGML_CUDA_CC_DP4A || !ggml_cuda_pascal_mmq_enabled() || args.ids_dst ||
+         args.ncols_x % config.K_vram != 0 || int64_t(ntiles_dst)*blocks_per_ne00_fd.z >= (1 << 30));
+#endif
     if (force_tiling && block_nums_xy_tiling.y <= 65535) {
         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
@@ -877,7 +885,6 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
              ntj_fd, make_uint3(0, 0, 0), args.type_dst);
         return;
     }
-#endif // GGML_USE_HIP
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 

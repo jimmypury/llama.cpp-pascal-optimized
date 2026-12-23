@@ -100,6 +100,12 @@ done
 | PTQ1 | 仅针对已有 PTQ1_0 三值权重的稠密矩阵。SM 6.1 自动选择 GEMV 或 DP4A MMQ。普通 Q4/Q8 权重不会自动转换。`GGML_CUDA_PTQ1_PASCAL_GEMV=off` 关闭该 CUDA 路径，`GGML_CUDA_PTQ1_PASCAL_MMQ=off` 仅禁用 MMQ，`GGML_CUDA_PTQ1_PASCAL_MULTI=on` 试用 2 至 4 列内核。 |
 | Gated DeltaNet | SM 6.1 的 FP32 标量门控、宽度 128、至少 64 个 token 时自动启用分段计算。`GGML_CUDA_GDN_PASCAL` 支持 `auto`、`off`、`staged`。实验性分块可设置 `GGML_CUDA_GDN_PASCAL_CHUNK=16` 或 `32`，会增加工作区用量。 |
 
+### SM 6.1 的矩阵运算
+
+- 单列量化矩阵乘法可以合并兼容的偏置加法。稠密 PTQ1 还可在 1 至 4 列时合并门控投影和激活，带偏置时仅支持单列。不匹配的布局、缩放或输出重叠会回退。
+- 默认保留原有 MMVQ 阈值和普通分块。可设置 `GGML_CUDA_PASCAL_MMQ=on` 试用 `sm61_gemini` 的调度策略。Q2_K、Q3_K、Q6_K 和 Q8_0 从 5 列开始优先使用可用的 MMQ，Q4_K 和 Q5_K 从 6 列开始。合适的稠密、完整分块可以按 K 维分工（Stream-K）。这会改变浮点加法顺序，实际收益取决于模型和显卡。
+- 建议用相同的 `llama-bench` 参数分别测试默认和开启状态，再用 `GGML_CUDA_PASCAL_MMQ=on ./build-pascal/bin/test-ptq1-pascal` 检查 PTQ1 结果。运行时需要可用的 SM 6.1 显卡。
+
 ## 来源及兼容性
 
 - 上游源码快照为 [ggml-org/llama.cpp 2bd161d3](https://github.com/ggml-org/llama.cpp/commit/2bd161d32aa96d469a4ed7d2ad096bde934d1765)，独立仓库省略了上游 GitHub Actions 工作流。

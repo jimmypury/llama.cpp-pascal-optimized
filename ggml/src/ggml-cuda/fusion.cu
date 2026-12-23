@@ -153,7 +153,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool bias_only) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -167,8 +167,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
 
-    // fusion is not universally faster on Pascal
-    if (cc < GGML_CUDA_CC_VOLTA) {
+    // On SM 6.1 only fuse the simple bias epilogue. A second weight
+    // matrix for GLU costs extra registers in the inner loop.
+    if (cc < GGML_CUDA_CC_VOLTA && !(cc == GGML_CUDA_CC_DP4A && bias_only)) {
         return false;
     }
     //we only support fusion for ncols_dst = 1
@@ -2405,6 +2406,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+            if (op == GGML_OP_MUL_MAT &&
+                    ggml_cuda_try_fuse_ptq1_pascal(*cuda_ctx, up_n, gate_n, up_bias_tensor, gate_bias_tensor, glu)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = 5;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
@@ -2445,6 +2453,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (op == GGML_OP_MUL_MAT &&
+                    ggml_cuda_try_fuse_ptq1_pascal(*cuda_ctx, up, gate, nullptr, nullptr, glu)) {
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
@@ -2548,7 +2563,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             break;
         }
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+        if (op == GGML_OP_MUL_MAT &&
+                ggml_cuda_try_fuse_ptq1_pascal(*cuda_ctx, mm_node, nullptr, bias_tensor, nullptr, bias_node)) {
+            fused_mul_mat_vec = true;
+            fused_node_count  = 2;
+            break;
+        }
+
+        // ADD_ID reads the expert bias with the output channel stride.
+        // Only take the Pascal fast path when this indexing is valid.
+        const bool pascal_bias = ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_DP4A &&
+            !ggml_get_src_scale(mm_node, 1) &&
+            (bias_op == GGML_OP_ADD || (bias_tensor->nb[0] == sizeof(float) &&
+             bias_tensor->nb[1] == bias_node->nb[1] && bias_tensor->ne[1] == src0->ne[2])) &&
+            !ggml_cuda_tensors_overlap(bias_node, src0) && !ggml_cuda_tensors_overlap(bias_node, bias_tensor) &&
+            (!ids || !ggml_cuda_tensors_overlap(bias_node, ids));
+        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, pascal_bias)) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;

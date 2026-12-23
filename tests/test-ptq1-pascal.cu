@@ -234,6 +234,71 @@ static void check_dispatch(ggml_backend_t backend, int k, int m, int n) {
     ggml_free(ctx);
 }
 
+// Make the Q8 activation scale exactly 1 in every block. Distinct gate/up
+// rows and biases catch swapped operands, including on a partial final CTA.
+static void check_epilogue(ggml_backend_t backend, ggml_type type, int n, bool glu, bool bias) {
+    constexpr int k = 384, m = 37;
+    auto * ctx = ggml_init({2*1024*1024, nullptr, true});
+    auto * w = ggml_new_tensor_2d(ctx, type, k, m);
+    auto * g = ggml_dup_tensor(ctx, w);
+    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+    auto * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
+    auto * c = ggml_dup_tensor(ctx, b);
+    auto * up = ggml_mul_mat(ctx, w, x);
+    auto * gate = ggml_mul_mat(ctx, g, x);
+    if (bias) {
+        up = ggml_add(ctx, up, b);
+        gate = ggml_add(ctx, gate, c);
+    }
+    auto * y = glu ? ggml_swiglu_split(ctx, gate, up) : up;
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, y);
+    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buf);
+
+    std::vector<float> input(k*n), result(m*n), up_bias(m), gate_bias(m);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < k; i += 32) {
+            input[j*k+i] = 127;
+        }
+        input[j*k+1] = 2+j;
+        input[j*k+2] = 1-j;
+    }
+    for (int i = 0; i < m; ++i) {
+        up_bias[i] = (i-15)*0.125f;
+        gate_bias[i] = (i-20)*0.0625f;
+    }
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(b, up_bias.data(), 0, ggml_nbytes(b));
+    ggml_backend_tensor_set(c, gate_bias.data(), 0, ggml_nbytes(c));
+    const auto * traits = ggml_get_type_traits(type);
+    auto make_weights = [&](ggml_tensor * t, int pos) {
+        std::vector<float> a(k*m);
+        for (int i = 0; i < m; ++i) {
+            a[i*k+pos] = (i % (pos+1) == 0) ? -1.0f : 1.0f;
+        }
+        std::vector<uint8_t> packed(ggml_nbytes(t));
+        traits->from_float_ref(a.data(), packed.data(), k*m);
+        traits->to_float(packed.data(), a.data(), k*m);
+        ggml_backend_tensor_set(t, packed.data(), 0, packed.size());
+        return a;
+    };
+    const auto u = make_weights(w, 1);
+    const auto v = make_weights(g, 2);
+    GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_tensor_get(y, result.data(), 0, ggml_nbytes(y));
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < m; ++i) {
+            const float a = u[i*k+1]*input[j*k+1] + (bias ? up_bias[i] : 0);
+            const float z = v[i*k+2]*input[j*k+2] + (bias ? gate_bias[i] : 0);
+            const float ref = glu ? a*z/(1.0f + expf(-z)) : a;
+            GGML_ASSERT(fabsf(result[j*m+i] - ref) < 1e-4f*(1.0f + fabsf(ref)));
+        }
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
 int main(int argc,char ** argv) {
     int count = 0;
     const auto err = cudaGetDeviceCount(&count);
@@ -255,6 +320,11 @@ int main(int argc,char ** argv) {
             check_dispatch(backend, 768, 37, n);
         }
         check_dispatch(backend, 384, 37, 9);
+        check_dispatch(backend, 4096, 128, 7);
+        check_epilogue(backend, GGML_TYPE_Q8_0, 1, false, true);
+        check_epilogue(backend, GGML_TYPE_PTQ1_0, 1, false, true);
+        check_epilogue(backend, GGML_TYPE_PTQ1_0, 1, true, true);
+        check_epilogue(backend, GGML_TYPE_PTQ1_0, 4, true, false);
         for(int k:{128,384,4096,5120,6144,17408}) for(int n:{1,2,3,4}) shape(k,37,n,false);
         shape(5120,37,4,false,true);
         for (int n : {5,8,17}) shape(5120,37,n,false);

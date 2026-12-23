@@ -402,6 +402,21 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
         }
     }
+    if (cc == GGML_CUDA_CC_DP4A && ggml_cuda_pascal_mmq_enabled() && ne11 > 4 &&
+            ggml_cuda_should_use_mmq(type, cc, ne11, 0)) {
+        switch (type) {
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_Q8_0:
+                return ne11 <= 4;
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+                return ne11 <= 5;
+            default:
+                return ne11 <= MMVQ_MAX_BATCH_SIZE;
+        }
+    }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_VOLTA) {
         switch (type) {
             case GGML_TYPE_Q2_K:
