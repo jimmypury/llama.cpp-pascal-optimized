@@ -63,3 +63,12 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
 
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
+
+bool ggml_cuda_should_fuse_mul_mat_ptq1_pascal(
+        const ggml_tensor * up, const ggml_tensor * gate,
+        const ggml_tensor * up_bias, const ggml_tensor * gate_bias,
+        const ggml_tensor * dst, int cc);
+
+void ggml_cuda_mul_mat_ptq1_pascal_fused(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);

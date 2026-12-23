@@ -41,8 +41,8 @@ struct ggml_cuda_gdn_norm {
 // loads across the CTA while preserving the exact recurrent/snapshot order.
 template<int D, int C, int Tile, bool Keep>
 __global__ __launch_bounds__(128,2) void gated_delta_net_pascal(
-        const float * q, const float * k, const float * v, const float * g,
-        const float * beta, const float * curr_state, float * dst, float * state,
+        const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v, const float * __restrict__ g,
+        const float * __restrict__ beta, const float * __restrict__ curr_state, float * __restrict__ dst, float * __restrict__ state,
         int64_t H, int64_t n_tokens, int64_t n_seqs,
         int64_t sq1, int64_t sq2, int64_t sq3,
         int64_t sv1, int64_t sv2, int64_t sv3,
@@ -61,22 +61,23 @@ __global__ __launch_bounds__(128,2) void gated_delta_net_pascal(
 #pragma unroll
         for (int r = 0; r < R; ++r) shard[c][r] = curr_state[state_base+(col0+c)*D+lane+32*r];
     }
-    __shared__ float qs[Tile][D], ks[Tile][D], vs[Tile][Columns];
+    __shared__ float qs[Tile][D + 1], ks[Tile][D + 1], vs[Tile][Columns + 1];
     __shared__ float gs[Tile], bs[Tile];
     for (int t0 = 0; t0 < n_tokens; t0 += Tile) {
         const int count = int(n_tokens-t0) < Tile ? int(n_tokens-t0) : Tile;
         for (int i = tid; i < count*D; i += 128) {
             const int t = i/D, j = i%D;
-            qs[t][j] = q[qseq*sq3+(t0+t)*sq2+qhead*sq1+j];
-            ks[t][j] = k[qseq*sq3+(t0+t)*sq2+qhead*sq1+j];
+            const int64_t qk_off = qseq*sq3+(t0+t)*sq2+qhead*sq1+j;
+            qs[t][j] = __ldg(q + qk_off);
+            ks[t][j] = __ldg(k + qk_off);
         }
         for (int i = tid; i < count*Columns; i += 128) {
             const int t = i/Columns, c = i%Columns;
-            vs[t][c] = v[seq*sv3+(t0+t)*sv2+head*sv1+blockIdx.z*Columns+c];
+            vs[t][c] = __ldg(v + seq*sv3+(t0+t)*sv2+head*sv1+blockIdx.z*Columns+c);
         }
         if (tid < count) {
             const int64_t offset = seq*sb3+(t0+tid)*sb2+head*sb1;
-            gs[tid] = expf(g[offset]); bs[tid] = beta[offset];
+            gs[tid] = expf(__ldg(g + offset)); bs[tid] = __ldg(beta + offset);
         }
         __syncthreads();
         for (int t = 0; t < count; ++t) {
@@ -136,8 +137,8 @@ __device__ __forceinline__ float gdn_chunk_exp(float x) {
 
 template<int C, bool SumEps>
 static __global__ void __launch_bounds__(128, 2) gdn_chunk_prepare(
-        const float * q, const float * k, const float * v, const float * g, const float * beta,
-        float * work, int H, int tokens, int chunks,
+        const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v, const float * __restrict__ g, const float * __restrict__ beta,
+        float * __restrict__ work, int H, int tokens, int chunks,
         int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
         int64_t sb1, int64_t sb2, int64_t sb3, uint3 head_magic, uint3 seq_magic,
         ggml_cuda_gdn_norm norm) {
@@ -147,8 +148,9 @@ static __global__ void __launch_bounds__(128, 2) gdn_chunk_prepare(
     const int start=chunk*C, count=min(C,tokens-start);
     const int qh=fastmodulo(head,head_magic), qs=fastdiv(seq,seq_magic);
     gdn_chunk_layout<C> out(work+((size_t(seq)*H+head)*chunks+chunk)*gdn_chunk_layout<C>::floats);
-    // 29,696 B C32; pad key rows to avoid shared-bank conflicts in UT GEMMs.
-    __shared__ float keys[C][D+1], inverse[C][C+1], attention[C][C+1];
+    // 29,696 B at C=32 (fits 2 blocks/SM on SM 6.0's 64 KB/SM); only cache queries in SRAM for C<=16.
+    constexpr int QCacheRows = C <= 16 ? C : 1;
+    __shared__ float keys[C][D+1], queries[QCacheRows][D+1], inverse[C][C+1], attention[C][C+1];
     __shared__ float gates[C], betas[C], prefix[C], row[C], decay_matrix[C][C+1];
     ggml_cuda_pdl_sync();
     for (int t=tid; t<C; t+=128) {
@@ -162,8 +164,9 @@ static __global__ void __launch_bounds__(128, 2) gdn_chunk_prepare(
 #pragma unroll
         for(int r=0;r<4;++r) {
             const int i=lane+32*r;
-            qr[r]=t<count ? q[qs*sq3+(start+t)*sq2+qh*sq1+i] : 0.0f;
-            kr[r]=t<count ? k[qs*sq3+(start+t)*sq2+qh*sq1+i] : 0.0f;
+            const int64_t qk_off = qs*sq3+(start+t)*sq2+qh*sq1+i;
+            qr[r]=t<count ? __ldg(q + qk_off) : 0.0f;
+            kr[r]=t<count ? __ldg(k + qk_off) : 0.0f;
             qsum=fmaf(qr[r],qr[r],qsum); ksum=fmaf(kr[r],kr[r],ksum);
         }
         if(SumEps || norm.eps>=0) {
@@ -181,7 +184,7 @@ static __global__ void __launch_bounds__(128, 2) gdn_chunk_prepare(
 #pragma unroll
         for(int r=0;r<4;++r) {
             const int i=lane+32*r;
-            out.q[t*D+i]=qr[r]; keys[t][i]=kr[r]; out.k[t*D+i]=kr[r];
+            out.q[t*D+i]=qr[r]; if constexpr (C <= 16) queries[t][i]=qr[r]; keys[t][i]=kr[r]; out.k[t*D+i]=kr[r];
         }
         if(lane==0) {
             float product=1;
@@ -205,7 +208,7 @@ static __global__ void __launch_bounds__(128, 2) gdn_chunk_prepare(
     for(int i=warp;i<C;i+=4) {
         float qi[4],ki[4];
 #pragma unroll
-        for(int r=0;r<4;++r) { qi[r]=out.q[i*D+lane+32*r]; ki[r]=keys[i][lane+32*r]; }
+        for(int r=0;r<4;++r) { if constexpr (C <= 16) { qi[r]=queries[i][lane+32*r]; } else { qi[r]=out.q[i*D+lane+32*r]; } ki[r]=keys[i][lane+32*r]; }
         for(int j=0;j<C;++j) {
             float kk=0,qk=0;
             if(j<=i) {
@@ -256,7 +259,7 @@ static __global__ void __launch_bounds__(128, 2) gdn_chunk_prepare(
 // of the entire state. Token rows are computed in parallel within the chunk.
 template<int C, int Columns=16, bool Keep=false, int TileK=(C==16 ? 64 : 32)>
 static __global__ void __launch_bounds__(128, 4) gdn_chunk_apply(
-        const float * work, const float * input, float * dst, float * states,
+        const float * __restrict__ work, const float * __restrict__ input, float * __restrict__ dst, float * __restrict__ states,
         int H, int tokens, int chunks, int64_t slot_stride, int snapshots, float scale) {
     constexpr int D=128, Parts=128/C, Acc=Columns/Parts;
     static_assert(D%TileK==0 && Columns==16,"Pascal SIMT matrix tile");

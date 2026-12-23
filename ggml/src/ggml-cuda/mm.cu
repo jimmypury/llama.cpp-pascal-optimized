@@ -476,6 +476,94 @@ static void ggml_cuda_mul_mat_ptq1_pascal(ggml_backend_cuda_context & ctx, ggml_
 }
 #endif
 
+bool ggml_cuda_should_fuse_mul_mat_ptq1_pascal(
+        const ggml_tensor * up, const ggml_tensor * gate,
+        const ggml_tensor * up_bias, const ggml_tensor * gate_bias,
+        const ggml_tensor * dst, int cc) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cc < GGML_CUDA_CC_DP4A || up->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * src0 = up->src[0];
+    const ggml_tensor * src1 = up->src[1];
+    if (src0->type != GGML_TYPE_PTQ1_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (ggml_get_src_scale(up, 0) != nullptr) {
+        return false;
+    }
+    const int k = src0->ne[0];
+    const int columns = src1->ne[1];
+    if (k % QK_PTQ1_0 != 0 || columns < 1 || columns > 4) {
+        return false;
+    }
+    if (up_bias != nullptr) {
+        if (columns != 1 || up_bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(up_bias)) {
+            return false;
+        }
+    }
+    if (gate_bias != nullptr) {
+        if (columns != 1 || gate_bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate_bias)) {
+            return false;
+        }
+    }
+    const ptq1_pascal_config cfg = ptq1_pascal_select(k);
+    const size_t shared_bytes = size_t(cfg.rows) * (k / QK_PTQ1_0) * sizeof(float) * (gate != nullptr ? 2 : 1);
+    if (shared_bytes > size_t(ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo)) {
+        return false;
+    }
+    if (gate != nullptr) {
+        if (gate->op != GGML_OP_MUL_MAT || gate->src[1] != src1 || ggml_get_src_scale(gate, 0) != nullptr) {
+            return false;
+        }
+        const ggml_tensor * gate_w = gate->src[0];
+        if (gate_w->type != GGML_TYPE_PTQ1_0 || gate_w->ne[0] != src0->ne[0] || gate_w->ne[1] != src0->ne[1] ||
+                gate_w->ne[2] != 1 || gate_w->ne[3] != 1 || gate_w->nb[1] != src0->nb[1]) {
+            return false;
+        }
+        const ggml_glu_op glu_op = ggml_get_glu_op(dst);
+        if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU &&
+                glu_op != GGML_GLU_OP_SWIGLU_OAI && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) {
+            return false;
+        }
+        if (glu_op == GGML_GLU_OP_SWIGLU_OAI &&
+                (ggml_get_op_params_f32(dst, 2) != 1.702f || ggml_get_op_params_f32(dst, 3) != 7.0f)) {
+            return false;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(up, gate, up_bias, gate_bias, dst, cc);
+    return false;
+#endif
+}
+
+void ggml_cuda_mul_mat_ptq1_pascal_fused(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int k = src0->ne[0], rows = src0->ne[1], columns = src1->ne[1];
+    ptq1_pascal_fusion pf{};
+    if (fusion != nullptr) {
+        pf.gate      = fusion->gate ? (const block_ptq1_0 *) fusion->gate->data : nullptr;
+        pf.bias      = fusion->x_bias ? (const float *) fusion->x_bias->data : nullptr;
+        pf.gate_bias = fusion->gate_bias ? (const float *) fusion->gate_bias->data : nullptr;
+        pf.op        = fusion->glu_op;
+        pf.limit     = fusion->glu_limit;
+    }
+    ggml_cuda_pool_alloc<uint32_t> a(ctx.pool(), ptq1_pascal_bytes(k, columns)/sizeof(uint32_t));
+    quantize_ptq1_pascal_cuda((const float *) src1->data, a.get(), k, columns, src1->nb[1]/sizeof(float), ctx.stream());
+    ptq1_pascal_launch(ptq1_pascal_select(k), (const block_ptq1_0 *) src0->data, a.get(), (float *) dst->data,
+        k, rows, columns, src0->nb[1]/sizeof(block_ptq1_0), dst->nb[1]/sizeof(float), pf, ctx.stream());
+#else
+    GGML_UNUSED_VARS(ctx, src0, src1, dst, fusion);
+    GGML_ABORT("PTQ1 Pascal fusion is only supported on CUDA");
+#endif
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {

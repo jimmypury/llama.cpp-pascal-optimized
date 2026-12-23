@@ -153,7 +153,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool is_glu) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -167,8 +167,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
 
-    // fusion is not universally faster on Pascal
-    if (cc < GGML_CUDA_CC_VOLTA) {
+    // GLU fusion doubles register pressure on Pascal, but epilogue bias fusion (MUL_MAT + ADD)
+    // adds zero inner-loop pressure and saves a full global memory round-trip on SM 6.1.
+    if (cc < GGML_CUDA_CC_VOLTA && (is_glu || cc < GGML_CUDA_CC_DP4A)) {
         return false;
     }
     //we only support fusion for ncols_dst = 1
@@ -2405,6 +2406,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+            if (op == GGML_OP_MUL_MAT && !ggml_cuda_tensors_overlap(glu, src1) &&
+                    ggml_cuda_should_fuse_mul_mat_ptq1_pascal(up_n, gate_n, up_bias_tensor, gate_bias_tensor, glu,
+                        ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate       = gate_n->src[0];
+                fusion_data.x_bias     = up_bias_tensor;
+                fusion_data.gate_bias  = gate_bias_tensor;
+                fusion_data.glu_op     = ggml_get_glu_op(glu);
+                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+
+                ggml_cuda_mul_mat_ptq1_pascal_fused(*cuda_ctx, src0, src1, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 5;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
@@ -2445,6 +2462,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (op == GGML_OP_MUL_MAT && !ggml_cuda_tensors_overlap(glu, src1) &&
+                    ggml_cuda_should_fuse_mul_mat_ptq1_pascal(up, gate, nullptr, nullptr, glu,
+                        ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate       = gate->src[0];
+                fusion_data.glu_op     = ggml_get_glu_op(glu);
+                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+
+                ggml_cuda_mul_mat_ptq1_pascal_fused(*cuda_ctx, src0, src1, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
@@ -2548,7 +2579,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             break;
         }
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+        if (op == GGML_OP_MUL_MAT && !ggml_cuda_tensors_overlap(bias_node, src1) &&
+                ggml_cuda_should_fuse_mul_mat_ptq1_pascal(mm_node, nullptr, bias_tensor, nullptr, bias_node,
+                    ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+            ggml_cuda_mul_mat_ptq1_pascal_fused(*cuda_ctx, src0, src1, bias_node, &fusion_data);
+            fused_mul_mat_vec = true;
+            fused_node_count  = 2;
+            break;
+        }
+
+        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, false)) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
