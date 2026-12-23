@@ -61,9 +61,17 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
     return __dp4a(a, b, c);
 #else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
-    const int8_t * a8 = (const int8_t *) &a;
-    const int8_t * b8 = (const int8_t *) &b;
-    return c + a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
+    // Register-only bit-exact signed 8-bit dot product without taking the address
+    // of a/b (avoids local-memory spills and maps to Pascal SM 6.0 BFE/XMAD).
+    const int a0 = int(int8_t(a));
+    const int b0 = int(int8_t(b));
+    const int a1 = int(int8_t(a >> 8));
+    const int b1 = int(int8_t(b >> 8));
+    const int a2 = int(int8_t(a >> 16));
+    const int b2 = int(int8_t(b >> 16));
+    const int a3 = int(int8_t(a >> 24));
+    const int b3 = int(int8_t(b >> 24));
+    return c + a0*b0 + a1*b1 + a2*b2 + a3*b3;
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
 
 #endif // defined(GGML_USE_HIP)

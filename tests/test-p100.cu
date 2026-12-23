@@ -84,20 +84,28 @@ int main(int argc, char ** argv) {
     } else if (argc != 2 || strcmp(argv[1], "--host") != 0) {
         return 2;
     }
-    for (int n : { 1, 2, 3, 4 }) {
+    for (int n : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
         check<GGML_TYPE_Q4_0>(gpu, 544, 37, n);
+        check<GGML_TYPE_Q4_1>(gpu, 544, 37, n);
+        check<GGML_TYPE_Q5_0>(gpu, 544, 37, n);
+        check<GGML_TYPE_Q5_1>(gpu, 544, 37, n);
         check<GGML_TYPE_Q8_0>(gpu, 544, 37, n);
+        check<GGML_TYPE_Q2_K>(gpu, 768, 37, n);
+        check<GGML_TYPE_Q3_K>(gpu, 768, 37, n);
         check<GGML_TYPE_Q4_K>(gpu, 768, 37, n);
         check<GGML_TYPE_Q5_K>(gpu, 768, 37, n);
         check<GGML_TYPE_Q6_K>(gpu, 768, 37, n);
         check<GGML_TYPE_PTQ1_0>(gpu, 384, 37, n);
     }
+    // Exercise small-M 1-row Split-K path (nb >= 4, rows <= 1024)
+    check<GGML_TYPE_Q4_K>(gpu, 1024, 64, 2);
+    check<GGML_TYPE_Q6_K>(gpu, 1024, 64, 2);
     check<GGML_TYPE_PTQ1_0>(gpu, 512, 37, 17);
     if (gpu) {
         // Cross the 64 MiB panel boundary and check the last partial panel.
-        check<GGML_TYPE_PTQ1_0>(gpu, 4096, 4097, 5);
+        check<GGML_TYPE_PTQ1_0>(gpu, 4096, 4097, 9);
         ggml_backend_free(gpu);
         std::puts("P100 graph computations passed");
     }
-    std::puts("Six P100 weight decoders matched the GGML reference");
+    std::puts("All eleven P100 weight decoders matched the GGML reference");
 }
