@@ -129,6 +129,18 @@ static inline bool p100_gemv_enabled() {
     return enabled;
 }
 
+// Keep the kernel arguments as template parameters. NVCC with MSVC cannot
+// use a captured constexpr from an outer lambda to specialize the launch.
+template<ggml_type type, int cols>
+static void p100_launch_dense(bool split, const ggml_cuda_kernel_launch_params & params,
+        const ggml_tensor * w, const float * x, float * y, int nb, int rows, int stride) {
+    if (split) {
+        ggml_cuda_kernel_launch(p100_gemv<type, cols, true>, params, w->data, x, y, nb, rows, w->nb[1], stride);
+    } else {
+        ggml_cuda_kernel_launch(p100_gemv<type, cols, false>, params, w->data, x, y, nb, rows, w->nb[1], stride);
+    }
+}
+
 // Restricted to dense, normal-layout weights. Other shapes and explicitly
 // quantized activations keep the existing backend dispatch.
 static bool p100_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
@@ -162,24 +174,15 @@ static bool p100_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
         const bool split = rows <= 1024 && nb >= 4;
         const ggml_cuda_kernel_launch_params params(
             dim3(split ? rows : (rows + 3) / 4), dim3(32, 4), 0, ctx.stream());
-        auto launch_cols = [&](auto count) {
-            constexpr int n = decltype(count)::value;
-            // MSVC cannot resolve a conditional expression between NVCC kernel stubs.
-            if (split) {
-                ggml_cuda_kernel_launch(p100_gemv<type, n, true>, params, w->data, input, output, nb, rows, w->nb[1], stride);
-            } else {
-                ggml_cuda_kernel_launch(p100_gemv<type, n, false>, params, w->data, input, output, nb, rows, w->nb[1], stride);
-            }
-        };
         switch (cols) {
-            case 1: launch_cols(std::integral_constant<int, 1>{}); break;
-            case 2: launch_cols(std::integral_constant<int, 2>{}); break;
-            case 3: launch_cols(std::integral_constant<int, 3>{}); break;
-            case 4: launch_cols(std::integral_constant<int, 4>{}); break;
-            case 5: launch_cols(std::integral_constant<int, 5>{}); break;
-            case 6: launch_cols(std::integral_constant<int, 6>{}); break;
-            case 7: launch_cols(std::integral_constant<int, 7>{}); break;
-            case 8: launch_cols(std::integral_constant<int, 8>{}); break;
+            case 1: p100_launch_dense<type, 1>(split, params, w, input, output, nb, rows, stride); break;
+            case 2: p100_launch_dense<type, 2>(split, params, w, input, output, nb, rows, stride); break;
+            case 3: p100_launch_dense<type, 3>(split, params, w, input, output, nb, rows, stride); break;
+            case 4: p100_launch_dense<type, 4>(split, params, w, input, output, nb, rows, stride); break;
+            case 5: p100_launch_dense<type, 5>(split, params, w, input, output, nb, rows, stride); break;
+            case 6: p100_launch_dense<type, 6>(split, params, w, input, output, nb, rows, stride); break;
+            case 7: p100_launch_dense<type, 7>(split, params, w, input, output, nb, rows, stride); break;
+            case 8: p100_launch_dense<type, 8>(split, params, w, input, output, nb, rows, stride); break;
             default: GGML_ABORT("invalid P100 column count");
         }
         return true;
@@ -216,6 +219,16 @@ static inline bool p100_mul_mat_id_supported(
     return true;
 }
 
+template<ggml_type type, bool split>
+static void p100_launch_id(const ggml_cuda_kernel_launch_params & params, const ggml_tensor * w,
+        const ggml_tensor * x, const ggml_tensor * ids, ggml_tensor * dst, int nb, int rows) {
+    ggml_cuda_kernel_launch(p100_gemv_id<type, split>, params, w->data, static_cast<const float *>(x->data),
+            static_cast<const int32_t *>(ids->data), static_cast<float *>(dst->data), nb, rows,
+            w->nb[1], w->nb[2], int(w->ne[2]), int(x->ne[1]),
+            int64_t(x->nb[1]/sizeof(float)), int64_t(x->nb[2]/sizeof(float)),
+            int64_t(dst->nb[1]/sizeof(float)), int64_t(dst->nb[2]/sizeof(float)), int64_t(ids->nb[1]/sizeof(int32_t)));
+}
+
 static void p100_mul_mat_id(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids, ggml_tensor * dst) {
@@ -223,14 +236,6 @@ static void p100_mul_mat_id(
     const int rows = src0->ne[1];
     const int n_expert_used = dst->ne[1];
     const int n_tokens = dst->ne[2];
-    const int nchannels_y = src1->ne[1];
-    const size_t row_byte_stride = src0->nb[1];
-    const size_t expert_byte_stride = src0->nb[2];
-    const int64_t s11 = src1->nb[1] / sizeof(float);
-    const int64_t s12 = src1->nb[2] / sizeof(float);
-    const int64_t s1_dst = dst->nb[1] / sizeof(float);
-    const int64_t s2_dst = dst->nb[2] / sizeof(float);
-    const int64_t ids_stride = ids->nb[1] / sizeof(int32_t);
 
     const bool launched = p100_dispatch(src0->type, [&](auto format) {
         constexpr ggml_type type = decltype(format)::value;
@@ -241,16 +246,10 @@ static void p100_mul_mat_id(
             const bool split = rows <= 1024 && nb >= 4;
             const ggml_cuda_kernel_launch_params params(
                 dim3(split ? rows : (rows + 3)/4, n_expert_used, n_tokens), dim3(32, 4), 0, ctx.stream());
-            auto launch = [&](auto split_tag) {
-                ggml_cuda_kernel_launch(p100_gemv_id<type, decltype(split_tag)::value>, params,
-                        src0->data, static_cast<const float *>(src1->data), static_cast<const int32_t *>(ids->data),
-                        static_cast<float *>(dst->data), nb, rows, row_byte_stride, expert_byte_stride, int(src0->ne[2]),
-                        nchannels_y, s11, s12, s1_dst, s2_dst, ids_stride);
-            };
             if (split) {
-                launch(std::true_type{});
+                p100_launch_id<type, true>(params, src0, src1, ids, dst, nb, rows);
             } else {
-                launch(std::false_type{});
+                p100_launch_id<type, false>(params, src0, src1, ids, dst, nb, rows);
             }
             return true;
         }
