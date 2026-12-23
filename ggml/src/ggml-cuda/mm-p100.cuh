@@ -164,8 +164,12 @@ static bool p100_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
             dim3(split ? rows : (rows + 3) / 4), dim3(32, 4), 0, ctx.stream());
         auto launch_cols = [&](auto count) {
             constexpr int n = decltype(count)::value;
-            auto kernel = split ? p100_gemv<type, n, true> : p100_gemv<type, n, false>;
-            ggml_cuda_kernel_launch(kernel, params, w->data, input, output, nb, rows, w->nb[1], stride);
+            // MSVC cannot resolve a conditional expression between NVCC kernel stubs.
+            if (split) {
+                ggml_cuda_kernel_launch(p100_gemv<type, n, true>, params, w->data, input, output, nb, rows, w->nb[1], stride);
+            } else {
+                ggml_cuda_kernel_launch(p100_gemv<type, n, false>, params, w->data, input, output, nb, rows, w->nb[1], stride);
+            }
         };
         switch (cols) {
             case 1: launch_cols(std::integral_constant<int, 1>{}); break;
@@ -237,11 +241,17 @@ static void p100_mul_mat_id(
             const bool split = rows <= 1024 && nb >= 4;
             const ggml_cuda_kernel_launch_params params(
                 dim3(split ? rows : (rows + 3)/4, n_expert_used, n_tokens), dim3(32, 4), 0, ctx.stream());
-            auto kernel = split ? p100_gemv_id<type, true> : p100_gemv_id<type, false>;
-            ggml_cuda_kernel_launch(kernel, params, src0->data, static_cast<const float *>(src1->data),
-                    static_cast<const int32_t *>(ids->data), static_cast<float *>(dst->data),
-                    nb, rows, row_byte_stride, expert_byte_stride, int(src0->ne[2]),
-                    nchannels_y, s11, s12, s1_dst, s2_dst, ids_stride);
+            auto launch = [&](auto split_tag) {
+                ggml_cuda_kernel_launch(p100_gemv_id<type, decltype(split_tag)::value>, params,
+                        src0->data, static_cast<const float *>(src1->data), static_cast<const int32_t *>(ids->data),
+                        static_cast<float *>(dst->data), nb, rows, row_byte_stride, expert_byte_stride, int(src0->ne[2]),
+                        nchannels_y, s11, s12, s1_dst, s2_dst, ids_stride);
+            };
+            if (split) {
+                launch(std::true_type{});
+            } else {
+                launch(std::false_type{});
+            }
             return true;
         }
     });
